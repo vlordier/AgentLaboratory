@@ -3,12 +3,16 @@
 Each node keeps a *local* index over the artifacts it holds;
 :meth:`LocalIndex.search` ranks documents with BM25 (``k1=1.5``,
 ``b=0.75``).  :func:`federated_search` fans a query out over several
-indexes, dedupes by ``doc_id`` keeping the maximum score, and returns
-the merged top-k.  In the deployed design a node daemon exposes its
-own ``LocalIndex`` over topic peers (see ``docs/DISTRIBUTED.md``:
-"Local indexes per node ... federated queries fan out to topic peers
-and merge results -- no central index"); transport is intentionally
-not implemented here.
+indexes and merges them with Reciprocal Rank Fusion (RRF): per-index
+BM25 raw scores are *incomparable* across indexes (corpus sizes/IDF
+differ, so a hostile tiny or stuffed index inflated its documents'
+raw scores), so fusion uses only each index's ranking --
+``score(doc) = sum over indexes of 1 / (60 + rank)`` with rank
+starting at 1 -- deduped by ``doc_id`` by fused sum.  In the deployed
+design a node daemon exposes its own ``LocalIndex`` over topic peers
+(see ``docs/DISTRIBUTED.md``: "Local indexes per node ... federated
+queries fan out to topic peers and merge results -- no central
+index"); transport is intentionally not implemented here.
 """
 
 from __future__ import annotations
@@ -126,33 +130,57 @@ class LocalIndex:
 def federated_search(
     query: str, indexes: Iterable[LocalIndex], k: int = 10
 ) -> list[tuple[str, float]]:
-    """Merge ``search`` results across indexes.
+    """Merge ``search`` results across indexes via Reciprocal Rank Fusion.
 
-    Dedupes by ``doc_id`` keeping the maximum score across indexes,
-    sorts by descending score (ties by ``doc_id``) and returns top-k.
+    For each index, take its ranking (fetched deeper than ``k`` — at
+    least top-100 per index — then truncate after fusion, so the
+    result is prefix-stable in ``k``); the fused
+    score for a ``doc_id`` is ``sum over indexes of 1 / (60 + rank)``
+    with ``rank`` starting at 1 in each index's ranking.  Raw per-index
+    BM25 scores are never compared across indexes (they are
+    incomparable between corpora -- the old max-raw-score merge let a
+    hostile tiny/stuffed index win; see docs/REVIEW.md #16).  Documents
+    are deduped by ``doc_id`` by their fused sum, sorted by descending
+    fused score (ties by ``doc_id``), and the top-k is returned.
+
+    Raises ``ValueError`` unless ``1 <= k <= 1000``.
     """
+    if isinstance(k, bool):
+        raise ValueError(f"k must satisfy 1 <= k <= 1000, got {k!r}")
+    if isinstance(k, float) and not k.is_integer():
+        raise ValueError(f"k must satisfy 1 <= k <= 1000, got {k!r}")
     try:
-        k = int(k)
-    except Exception:
+        k_int = int(k)  # type: ignore[arg-type]
+    except Exception as exc:
+        raise ValueError(f"k must satisfy 1 <= k <= 1000, got {k!r}") from exc
+    if not 1 <= k_int <= 1000:
+        raise ValueError(f"k must satisfy 1 <= k <= 1000, got {k!r}")
+    if indexes is None:
         return []
-    if k <= 0 or indexes is None:
-        return []
-    best: dict[str, float] = {}
+    # Fetch a deeper per-index ranking than k (at least 100, capped at
+    # the 1000 validation bound) so truncating to k after fusion is
+    # prefix-stable: federated(k=1) is the head of federated(k=10).
+    # Fetching only top-k per index would break that (a doc ranked 2nd
+    # in two indexes can fuse above both indexes' winners).
+    depth = min(1000, max(k_int, 100))
+    fused: dict[str, float] = {}
     for index in indexes:
         if index is None:
             continue
         try:
-            results = index.search(query, k=10**9)
+            results = index.search(query, k=depth)
         except TypeError:
             try:
                 results = index.search(query)
             except Exception:
                 continue
+            if results:
+                results = list(results)[:depth]
         except Exception:
             continue
-        for doc_id, score in results:
-            if score > best.get(doc_id, float("-inf")):
-                best[doc_id] = float(score)
-    merged = [(doc_id, score) for doc_id, score in best.items() if score > 0]
-    merged.sort(key=lambda item: (-item[1], item[0]))
-    return merged[:k]
+        if not results:
+            continue
+        for rank, (doc_id, _score) in enumerate(results, start=1):
+            fused[doc_id] = fused.get(doc_id, 0.0) + 1.0 / (60 + rank)
+    merged = sorted(fused.items(), key=lambda item: (-item[1], item[0]))
+    return merged[:k_int]

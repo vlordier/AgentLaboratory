@@ -98,6 +98,36 @@ def _pub_hex(identity: Any) -> str:
     raise TypeError("identity.public_key_der() must return bytes or hex str")
 
 
+def _der_bytes(value: Any) -> bytes:
+    """Normalise a public-key value (DER bytes or hex str) to bytes."""
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value)
+    if isinstance(value, str):
+        text = value.strip()
+        try:
+            return bytes.fromhex(text)
+        except ValueError:
+            return text.encode("utf-8")
+    raise TypeError("public key must be bytes or a hex str")
+
+
+def _lab_id_from_public_der(pub_der: Any) -> str:
+    """``"lab:" + sha256(der)``, lazily via identity with local fallback."""
+    der = _der_bytes(pub_der)
+    try:
+        from identity import lab_id_from_public_der as _identity_fn
+    except Exception:
+        _identity_fn = None
+    if _identity_fn is not None:
+        try:
+            result = _identity_fn(der)
+        except Exception:
+            result = None
+        if isinstance(result, str) and result:
+            return result
+    return "lab:" + hashlib.sha256(der).hexdigest()
+
+
 def _sig_hex(value: Any) -> str:
     if isinstance(value, str):
         return value
@@ -152,7 +182,8 @@ def _verify_signature(pub_der: bytes, obj: Any, sig: Any) -> bool:
 
 
 def verify_record(record: Any) -> bool:
-    """True iff record_hash recomputes and the signature verifies."""
+    """True iff record_hash recomputes, the signature verifies, and the
+    lab id derived from ``signer_public_key`` equals ``lab_id``."""
     if not isinstance(record, dict):
         return False
     try:
@@ -165,6 +196,11 @@ def verify_record(record: Any) -> bool:
             return False
         try:
             pub_der = bytes.fromhex(pub_hex) if isinstance(pub_hex, str) else bytes(pub_hex)
+        except Exception:
+            return False
+        try:
+            if _lab_id_from_public_der(pub_der) != record.get("lab_id"):
+                return False
         except Exception:
             return False
         signed_obj = {k: v for k, v in record.items() if k != "signature"}
@@ -240,6 +276,13 @@ class AnnouncementLog:
         lab_id = getattr(identity, "lab_id", None)
         if not isinstance(lab_id, str) or not lab_id:
             raise ValueError("identity must have a non-empty str lab_id")
+        publisher_pub_hex = _pub_hex(identity)
+        derived_lab = _lab_id_from_public_der(_der_bytes(publisher_pub_hex))
+        if derived_lab != lab_id:
+            raise ValueError(
+                "identity lab_id does not match derived lab id from "
+                f"public key: lab_id={lab_id!r} derived={derived_lab!r}"
+            )
         existing = self.read_all()
         prev_hash = existing[-1].get("record_hash", GENESIS_HASH) if existing else GENESIS_HASH
         base = {
@@ -250,7 +293,7 @@ class AnnouncementLog:
             "lab_id": lab_id,
             "ts": float(time.time()) if ts is None else float(ts),
             "prev_hash": prev_hash,
-            "signer_public_key": _pub_hex(identity),
+            "signer_public_key": publisher_pub_hex,
         }
         record_hash = hashlib.sha256(_canonical(base)).hexdigest()
         signed_obj = {**base, "record_hash": record_hash}
@@ -265,9 +308,16 @@ class AnnouncementLog:
         return _read_jsonl(self.path)
 
     def by_topic(self, topic: str) -> list[dict]:
+        """Stored records for ``topic``.
+
+        Returns stored records as-is: they are trustworthy because
+        ``sync_from`` only imports fully verified records and local
+        ``publish`` creates valid (binding-checked, signed) records.
+        """
         return [r for r in self.read_all() if r.get("topic") == topic]
 
     def by_artifact(self, artifact_hash: str) -> list[dict]:
+        """Stored records for ``artifact_hash`` (see :meth:`by_topic`)."""
         return [r for r in self.read_all() if r.get("artifact_hash") == artifact_hash]
 
     # -- verification ------------------------------------------------
@@ -304,26 +354,42 @@ class AnnouncementLog:
     def sync_from(self, other_path: Any) -> int:
         """Append records from another log that are missing locally.
 
-        Records are deduped by ``record_hash``, appended in ``ts`` order
-        as-is (their ``prev_hash`` still refers to the foreign chain --
-        merged logs are verified per-record hash + signature, not by a
-        single prev_hash chain), and records failing the hash check
-        (recomputed ``record_hash`` mismatch) are skipped.  Returns the
-        number of records added.
+        Only records passing *full* verification are imported: schema,
+        recomputed ``record_hash``, signature (``verify_json``), and
+        derived-lab binding (``lab_id`` derived from
+        ``signer_public_key``). Records are deduped by
+        ``(record_hash, signature)``, appended in ``ts`` order as-is
+        (their ``prev_hash`` still refers to the foreign chain --
+        merged logs are verified per-record, not by a single
+        prev_hash chain). Verification happens *before* dedupe
+        insertion, so a forged record cannot poison the dedupe set
+        and block a later legitimate record with the same hash.
+        Returns the number of records added.
         """
         other_records = self._records_from(other_path)
-        local_hashes = {
-            r.get("record_hash") for r in self.read_all() if r.get("record_hash")
-        }
-        seen = set(local_hashes)
+
+        def _dedupe_key(rec: dict) -> tuple[Any, Any]:
+            sig = rec.get("signature")
+            sig_key = bytes(sig).hex() if isinstance(sig, (bytes, bytearray)) else sig
+            return (rec.get("record_hash"), sig_key)
+
+        seen: set[tuple[Any, Any]] = set()
+        for local in self.read_all():
+            if local.get("record_hash"):
+                seen.add(_dedupe_key(local))
         candidates: list[dict] = []
         for record in other_records:
-            record_hash = record.get("record_hash") if isinstance(record, dict) else None
-            if not record_hash or record_hash in seen:
+            if not isinstance(record, dict):
                 continue
-            if not _hash_is_valid(record):
+            # Verify BEFORE dedupe insertion (pre-poison fix).
+            if record.get("schema") != SCHEMA:
                 continue
-            seen.add(record_hash)
+            if not verify_record(record):
+                continue
+            key = _dedupe_key(record)
+            if not key[0] or key in seen:
+                continue
+            seen.add(key)
             candidates.append(record)
 
         def _ts_key(rec: dict) -> tuple[float, str]:

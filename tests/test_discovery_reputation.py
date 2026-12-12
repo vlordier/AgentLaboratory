@@ -7,6 +7,7 @@ signing skip cleanly when ``cryptography`` is unavailable.  BM25 and
 ``compare_runs`` tests use plain dicts/strings and never skip.
 """
 
+import hashlib
 import inspect
 import json
 
@@ -29,15 +30,25 @@ def _canonical(obj) -> bytes:
 
 
 class _FakeIdentity:
-    """Minimal stand-in matching the identity duck-type contract."""
+    """Minimal stand-in matching the identity duck-type contract.
 
-    def __init__(self, lab_id):
-        self.lab_id = lab_id
+    ``lab_id`` is derived from the generated public key
+    (``"lab:" + sha256(der).hexdigest()``), like the real identity, so
+    it satisfies the signer<->lab binding enforced by discovery and
+    reputation.  The constructor argument is kept only as a human
+    name/seed for call-site compatibility.
+    """
+
+    def __init__(self, lab_id=None):
+        self._name = lab_id
         from cryptography.hazmat.primitives.asymmetric.ed25519 import (
             Ed25519PrivateKey,
         )
 
         self._private = Ed25519PrivateKey.generate()
+        self.lab_id = "lab:" + hashlib.sha256(
+            self.public_key_der()
+        ).hexdigest()
 
     def public_key_der(self) -> bytes:
         from cryptography.hazmat.primitives import serialization
@@ -204,6 +215,30 @@ def test_sync_from_skips_hash_invalid_records(tmp_path):
     topics = [r["topic"] for r in log_a.read_all()]
     assert "tampered" not in topics
     assert good2["artifact_hash"] == "artifact-c"
+
+
+def test_sync_from_forged_announcement_imports_zero(tmp_path):
+    ident = _make_identity("lab-a")
+    source = AnnouncementLog(tmp_path / "source.jsonl")
+    good = source.publish(ident, "t", "k", "artifact-b", ts=1001.0)
+
+    # Forged copy: hash still recomputes (signature is not hashed), but
+    # the signature is garbage, so verify-before-dedupe sync must
+    # import nothing.
+    forged = dict(good)
+    sig = forged["signature"]
+    forged["signature"] = ("0" if sig[0] != "0" else "1") + sig[1:]
+    forged_path = tmp_path / "forged.jsonl"
+    forged_path.write_text(
+        json.dumps(forged, sort_keys=True) + "\n", encoding="utf-8"
+    )
+
+    dest = AnnouncementLog(tmp_path / "dest.jsonl")
+    assert dest.sync_from(forged_path) == 0
+    assert dest.read_all() == []
+    # And the forged record must not poison dedupe for the genuine one.
+    assert dest.sync_from(source.path) == 1
+    assert dest.read_all() == [good]
 
 
 def test_verify_record_tamper_fails(tmp_path):
@@ -481,7 +516,7 @@ def test_local_index_add_artifact_text_and_replace():
     assert index.search("gamma")[0][0] == "doc"
 
 
-def test_federated_merge_dedupes_keeping_max():
+def test_federated_merge_uses_rrf_rank_fusion():
     index1 = LocalIndex()
     index1.add("shared", "alpha beta")
     index1.add("only1", "alpha one")
@@ -490,14 +525,28 @@ def test_federated_merge_dedupes_keeping_max():
     index2.add("shared", "alpha beta gamma gamma gamma")
     index2.add("only2", "gamma two")
 
-    local_shared_1 = dict(index1.search("alpha gamma"))["shared"]
-    local_shared_2 = dict(index2.search("alpha gamma"))["shared"]
+    # RRF semantics (not raw-score merging): fused score per doc is
+    # sum over indexes of 1/(60+rank), rank starting at 1, computed
+    # from each index's own search(query, k) ranking.
+    expected: dict[str, float] = {}
+    for index in (index1, index2):
+        for rank, (doc_id, _raw) in enumerate(
+            index.search("alpha gamma", k=10), start=1
+        ):
+            expected[doc_id] = expected.get(doc_id, 0.0) + 1.0 / (60 + rank)
 
     results = federated_search("alpha gamma", [index1, index2], k=10)
     doc_ids = [doc_id for doc_id, _ in results]
     assert doc_ids.count("shared") == 1
-    assert dict(results)["shared"] == max(local_shared_1, local_shared_2)
     assert set(doc_ids) == {"shared", "only1", "only2"}
+    fused = dict(results)
+    for doc_id, score in expected.items():
+        assert fused[doc_id] == pytest.approx(score)
+    # A doc present in both indexes (fused from two ranks) outranks
+    # single-index docs.
+    assert doc_ids[0] == "shared"
+    assert fused["shared"] > fused["only1"]
+    assert fused["shared"] > fused["only2"]
     scores = [score for _, score in results]
     assert scores == sorted(scores, reverse=True)
 
@@ -506,3 +555,18 @@ def test_federated_merge_dedupes_keeping_max():
     ]
     assert federated_search("alpha", []) == []
     assert federated_search("", [index1, index2]) == []
+
+
+@pytest.mark.parametrize("bad_k", [0, -1, 1001, 10**9, float("inf"), float("nan")])
+def test_federated_search_rejects_out_of_bounds_k(bad_k):
+    index = LocalIndex()
+    index.add("doc", "alpha beta")
+    with pytest.raises(ValueError):
+        federated_search("alpha", [index], k=bad_k)
+
+
+def test_federated_search_k_boundaries_are_allowed():
+    index = LocalIndex()
+    index.add("doc", "alpha beta")
+    assert [d for d, _ in federated_search("alpha", [index], k=1)] == ["doc"]
+    assert [d for d, _ in federated_search("alpha", [index], k=1000)] == ["doc"]
