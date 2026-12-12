@@ -136,12 +136,12 @@ Compute (§decentralised compute) + git (§decentralised git) + storage
 
 | Layer | Choice in this design | Status |
 |---|---|---|
-| Identity | Ed25519 lab keys (Radicle-style IDs / `did:key`), signed artifacts everywhere | designed (§1) |
-| Discovery + pubsub | libp2p gossipsub topics per research question; DHT/seed-assisted peer discovery; iroh for direct transfers | designed (§1, git section) |
-| Coordination | Work-stealing task claims with leases; node-side hardware matching (`HARDWARE.md`) | designed (§1) |
+| Identity | Ed25519 lab keys (Radicle-style IDs / `did:key`), signed artifacts everywhere | primitives implemented (`identity.py`); network integration designed (§1) |
+| Discovery + pubsub | libp2p gossipsub topics per research question; DHT/seed-assisted peer discovery; iroh for direct transfers | primitives implemented (`discovery.py`); network transport designed (§1, git section) |
+| Coordination | Work-stealing task claims with leases; node-side hardware matching (`HARDWARE.md`) | primitives implemented (`coordination.py`); network integration designed (§1) |
 | Execution | Pinned OCI containers, scrubbed env, resource limits from the task envelope | partly built (`tools.execute_code` hardening) |
-| Verification + reputation | ≥2-node replication, disputes, signed contribution receipts, review sortition | designed (§1, compute section) |
-| Indexing/search | **Local** indexes per node (embeddings over held artifacts, AgentRxiv-style semantic search), federated queries fan out to topic peers and merge results — no central index to corrupt or capture | to build (Phase 2) |
+| Verification + reputation | ≥2-node replication, disputes, signed contribution receipts, review sortition | primitives implemented (`reputation.py`); network integration designed (§1, compute section) |
+| Indexing/search | **Local** indexes per node (embeddings over held artifacts, AgentRxiv-style semantic search), federated queries fan out to topic peers and merge results — no central index to corrupt or capture | local primitives implemented (`searchindex.py`); federated network integration to build (Phase 2) |
 | Schema governance | Artifact schemas versioned in git (`agentlab-hardware-passport/1` is the pattern); changes are PRs with migration notes, labs pin the schema versions they speak | designed, mechanical |
 | Key custody | Lab keys are the crown jewels: hardware-backed keys where available, encrypted backups, rotation/revocation records as signed artifacts | to build (Phase 2) — do not improvise |
 | Client/UX | `agentlab node` daemon + CLI as the front door; a lab with only a laptop (M4 profile) must be able to join, contribute, and verify without running infrastructure | to build (Phase 2) |

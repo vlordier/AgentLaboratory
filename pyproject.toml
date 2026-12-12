@@ -51,6 +51,9 @@ dependencies = [
     "transformers>=4.46",
 ]
 
+[project.scripts]
+agentlab = "node:main"
+
 [project.optional-dependencies]
 local = [
     "accelerate>=1.1",

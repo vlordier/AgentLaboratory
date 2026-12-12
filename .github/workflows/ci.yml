@@ -26,7 +26,7 @@ jobs:
       - name: Install test dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install pytest pyyaml openai tiktoken anthropic google-genai requests
+          python -m pip install pytest pyyaml openai tiktoken anthropic google-genai requests cryptography
 
       - name: Byte-compile all sources
         run: python -m compileall -q .

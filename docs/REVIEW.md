@@ -148,3 +148,42 @@ with sane fees; no secrets found committed in the repo.
 5. Auction hardening: signed bids, deadlines, deposits (#7/#8).
 6. Reword status claims to match reality (#14); add hostile-case tests
    for every item above before calling any of it “implemented” again.
+
+## Resolution (same day, Dec 2026)
+
+All Critical/High items above were addressed in one fix sprint and
+re-probed live (9/9 attack probes now fail closed):
+
+- **#1 binding** — `identity.lab_id_from_public_der` enforced in every
+  verifier (credits, merge-replay, artifacts, claims, discovery,
+  reputation, checkpoints, privacy bindings); spends require
+  signer == subject == derived lab.
+- **#2 issuance** — verifier ≠ subject, mandatory `reference`,
+  protocol genesis/params constants recorded per entry and
+  *recomputed* at replay (inflated/backdated earns invalid), finite
+  validation throughout (incl. market/AMM).
+- **#3 live path** — `tools.execute_code` now runs generated code via
+  `sandbox.run_sandboxed` (no in-process exec); sandbox scrubbing
+  widened + temp HOME. Still isolation-lite by design (same UID) —
+  containers remain the Phase-2 boundary.
+- **#4 verify-before-count** — reputation/discovery/balance only count
+  verified records; sync dedupes after verification.
+- **#5 claims** — owner-only release, lease bounds, `flock` locking,
+  verified replay in `active_claims`.
+- **Auctions** — signed bids keyed by derived identity, deadlines,
+  no re-commit, nonce floor; double-auction phantom volume +
+  order-popping fixed; AMM fee/finite guards.
+- **Sealed envelopes** — optional Ed25519 sender signature over
+  envelope metadata, AAD bound to sender+recipients; `open_envelope`
+  can require an expected sender.
+- **Node CLI** — exact-key loading (ambiguous dir refused), missing
+  passphrase env fails loud, no unsigned-passport fallback, atomic
+  `O_EXCL` key writes.
+- **Docs honesty** — README/AGENTS/levers statuses corrected; CI now
+  installs `cryptography`; `agentlab` console entry point added;
+  `.gitignore` fixed.
+
+Remaining by-design gaps (not regressions): shill bidding with fresh
+identities (attributable, deposit/reputation mitigation designed),
+self-attested hardware passports (canary benchmarks designed),
+transport/daemon/DiLoCo/TEE/sortition (roadmap, Phase 2+).

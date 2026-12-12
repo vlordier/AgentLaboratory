@@ -26,19 +26,19 @@ linked doc, not built.
 
 | Lever | Maximise / minimise | Metric that proves it | Mechanism in this infrastructure | Status |
 |---|---|---|---|---|
-| **Compute** | maximise verified throughput per credit | tokens/s, training steps/s per passport class, per credit | passports + claim matching (`coordination.py`); DiLoCo outer loop; per-class credit pricing | partial |
+| **Compute** | maximise verified throughput per credit | tokens/s, training steps/s per passport class, per credit | passports + claim matching (`coordination.py`); DiLoCo outer loop designed (pilot pending); per-class credit pricing | partial |
 | **Memory hierarchy** | maximise useful capacity inside the memory wall | weights+KV+activations vs device GB; tokens resident per GB | per-class precision ladders, KV budgets, expert residency vs tiering (`hardware/*.yaml`, `OLMOE.md`) | partial |
 | **Bandwidth** | maximise useful bytes per byte moved (HBM, unified fabric, WAN) | achieved GB/s vs spec; network bytes per token/experiment | quantization as bandwidth multiplier, prefix-cache reuse, delta-only transfers, interconnect-aware placement | designed |
 | **Storage & reuse** | maximise reuse, minimise redundant bytes | hit rate; unique bytes per stored byte | content-addressed store, hash dedupe, git manifests + payload backends (`artifacts.py`) | partial |
-| **Existing knowledge (papers, code, checkpoints)** | maximise prior work absorbed; never retrain what exists | lit-review coverage; % runs initialised from artifacts | federated corpus (AgentRxiv generalised), search indexes, provenance parents, pretrained masters as campaign starts | partial |
+| **Existing knowledge (papers, code, checkpoints)** | maximise prior work absorbed; never retrain what exists | lit-review coverage; % runs initialised from artifacts | local corpus + search indexes; federation designed (AgentRxiv generalised), provenance parents, pretrained masters as campaign starts | partial |
 | **Data** | maximise gain per example | metric per 1k examples; dedup/contamination rate | preparation-stage artifacts, cheap-fleet preprocessing, distillation/synthetic data, hash-labelled datasets | partial |
 | **Model architecture** | maximise target metric per active param & per GB/s | metric at fixed active-params/bandwidth budget | campaign stack dimension per target passport; per-class exports | designed |
 | **Energy** | maximise metric per joule | joules per experiment / per 1M tokens | passport tok/s/W reporting, efficiency-weighted claims, idle work → efficient silicon | designed |
 | **Time-to-result** | minimise wall-clock to validated gain | hours campaign-start → replicated gain; experiments/day | fixed-budget autoresearch, overlapping pipeline, work-stealing, prefix locality | partial |
 | **Cost (credits)** | maximise metric per credit fleet-wide | metric points per credit; price per 1M tokens by class | credit ledger: early epoch multiplier + bounded market multiplier (`credits.py`) | partial |
-| **Privacy** | constraint: capability subject to data-class tier | workloads honoured at tier; ε where DP applies | tiers local→TEE, sealed artifacts, DP noise, redaction (`privacy.py`, `PRIVACY.md`) | partial |
-| **Trust & verification** | maximise confidence per verification credit | replication agreement; dispute rate; canary pass rate | ≥2 replication, signed receipts/reputation, sortition review (designed) | partial |
-| **Reuse & caching** | maximise work avoided | prefix-cache hit rate; avoided re-runs; dedupe ratio | engine prefix caches, artifact dedupe, results negative-memory, indexes | partial |
+| **Privacy** | constraint: capability subject to data-class tier | workloads honoured at tier; ε where DP applies | tiers local→TEE (routing designed), sealed artifacts, DP noise, redaction (`privacy.py`, `PRIVACY.md`) | partial |
+| **Trust & verification** | maximise confidence per verification credit | replication agreement; dispute rate | ≥2 replication, signed receipts/reputation, passport canaries (canaries designed), sortition review (designed) | partial |
+| **Reuse & caching** | maximise work avoided | prefix-cache hit rate; avoided re-runs; dedupe ratio | engine prefix caches, artifact dedupe, results.tsv discipline (template in autoresearch/program.md; live writer pending), indexes | partial |
 | **Exploration breadth** | maximise distinct stack variants tested per time | campaign matrix cells covered; dead-ends pruned once | parallel autoresearch across labs/dimensions; `results.tsv` memory | partial |
 | **Participation & diversity** | maximise labs & hardware classes contributing | active passports per class; targets with ≥1 eval node | one-command node join (`node.py`), laptop-class profiles first-class, reputation+credit incentives | partial |
 

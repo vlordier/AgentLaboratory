@@ -57,7 +57,9 @@ Rules:
   into LLM-generated code) and the `query_model` signature unchanged.
 - Tests live in `tests/` (mocked, no network/API keys); run with
   `uv run pytest -q` before committing.
-- Phase 0/1 decentralisation foundation is implemented: `identity.py`
+- Phase 0/1 decentralisation primitives implemented + tested; not yet
+  wired into the live workflow or a network transport (see
+  `docs/REVIEW.md`): `identity.py`
   (Ed25519 lab keys, encrypted key custody), `artifacts.py`
   (content-addressed signed artifact store + task/run schemas),
   `coordination.py` (hash-chained claim/lease ledger + hardware
