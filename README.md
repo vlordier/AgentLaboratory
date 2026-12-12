@@ -54,6 +54,10 @@ There is **no** `--llm-backend` CLI flag (the CLI only accepts `--yaml-location`
 
 You can run Agent Laboratory against a fully local, OpenAI-compatible OLMoE server instead of a hosted API: serve [`allenai/OLMoE-1B-7B-0125-Instruct`](https://huggingface.co/allenai/OLMoE-1B-7B-0125-Instruct) with [`scripts/serve_olmoe_vllm.sh`](scripts/serve_olmoe_vllm.sh), [`scripts/serve_olmoe_sglang.sh`](scripts/serve_olmoe_sglang.sh), or [`scripts/serve_olmoe_llamacpp.sh`](scripts/serve_olmoe_llamacpp.sh) (vLLM / SGLang / llama.cpp), then point a YAML config at it with `llm-backend: "local/allenai/OLMoE-1B-7B-0125-Instruct"` (env: `OLMOE_BASE_URL`, `OLMOE_MODEL`). See [docs/OLMOE.md](docs/OLMOE.md) for serving/memory details. Note the **4096-token context limit** — prompts must be kept short.
 
+#### Autoresearch mode
+
+Agent Laboratory's experiment loop follows the [autoresearch](https://github.com/karpathy/autoresearch) concept (Karpathy, 2026): an agent modifies one experiment file, runs it under a **fixed time budget**, checks a **fixed metric**, keeps the change if it improves (`results.tsv`: keep/discard/crash + git advance/reset), and repeats autonomously — ideally overnight. See [docs/AUTORESEARCH.md](docs/AUTORESEARCH.md) for the mapping onto this repo's phases, and [`autoresearch/program.md`](autoresearch/program.md) for a ready-to-use instruction template to point a coding agent at.
+
 ## 🖥️ Installation
 
 ### uv option (recommended)

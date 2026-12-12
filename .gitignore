@@ -25,3 +25,6 @@ agent_times_*.txt
 __pycache__/
 .venv/
 models/
+# autoresearch working notes (see docs/AUTORESEARCH.md) — never committed
+results.tsv
+run.log

@@ -57,3 +57,8 @@ Rules:
   into LLM-generated code) and the `query_model` signature unchanged.
 - Tests live in `tests/` (mocked, no network/API keys); run with
   `uv run pytest -q` before committing.
+- Autonomous experiment loops follow the autoresearch concept
+  (`docs/AUTORESEARCH.md`, template in `autoresearch/program.md`): one
+  candidate file, fixed time budget, fixed metric, `results.tsv`
+  keep/discard/crash logging, git advance/reset. Never edit the eval
+  harness to improve the metric.
