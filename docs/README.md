@@ -14,10 +14,13 @@
 | [GOVERNANCE.md](GOVERNANCE.md) | Fork rights, schema versioning, disputes, key revocation, licences |
 | [PRIVACY.md](PRIVACY.md) | Threat model, data classes, sealed artifacts, private training (secure agg/DP/split/TEE), inference privacy ladder, serving others, cross-hardware train→export→infer pipeline |
 | [CAMPAIGNS.md](CAMPAIGNS.md) | Research unit = (model × hardware target): stack-wide optimisation (engine/architecture/data/training/quant/serving), worked V100-train → M4-infer campaign, fleet resource maximisation |
+| [LEVERS.md](LEVERS.md) | The optimisation-lever taxonomy: every dimension maximised jointly (compute, bandwidth, memory, storage, existing knowledge, data, architecture, energy, time, cost, privacy, trust, reuse, exploration, participation) — registry in `../levers.py` |
 
-Reading order for the decentralised system: `HARDWARE.md` → `DISTRIBUTED.md`
-→ `DISTRIBUTED_COMPUTE.md` → `GOVERNANCE.md`, with `AUTORESEARCH.md` for the
-experiment loop and `OLMOE.md` for the local inference backend.
+Reading order for the decentralised system: `LEVERS.md` (the goal) →
+`HARDWARE.md` → `DISTRIBUTED.md` → `DISTRIBUTED_COMPUTE.md` →
+`GOVERNANCE.md`, with `AUTORESEARCH.md` for the experiment loop,
+`CAMPAIGNS.md` for (model × target) research, and `OLMOE.md` for the
+local inference backend.
 
 ## Code map (decentralisation foundation, Phases 0–1)
 
