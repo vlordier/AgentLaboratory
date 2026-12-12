@@ -84,6 +84,7 @@ py-modules = [
     "identity",
     "inference",
     "levers",
+    "market",
     "mlesolver",
     "node",
     "papersolver",

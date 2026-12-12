@@ -68,7 +68,9 @@ Rules:
   init/doctor/passport/status CLI), `credits.py` (compute-credit
   ledger: early-provider epoch multiplier + bounded market
   multiplier; design in `docs/DISTRIBUTED_COMPUTE.md` incl.
-  distributed training/inference survey), `privacy.py` (sealed
+  distributed training/inference survey), `market.py` (sealed-bid
+  Vickrey procurement auctions, batch double auctions, per-class AMM
+  pools), `privacy.py` (sealed
   artifacts to X25519 lab keys bound to Ed25519 identity, DP-noise
   helpers, prompt redaction; spec in `docs/PRIVACY.md` — data-class
   tiers: local → LAN → trusted peers → attested TEE → public, with

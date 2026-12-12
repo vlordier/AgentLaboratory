@@ -151,7 +151,47 @@ Spend: 375 credits ≈ 300k tokens at the genesis-era price (1 credit per
 inference. As utilisation rises, both earn-rates and prices move together,
 which is the regulation doing its job.
 
-### 3.6 What this deliberately is not
+### 3.6 Market microstructure: an (as-)optimal market for everything
+
+Credits (§3.1–3.6) are the currency; *allocation* needs markets per
+resource type. There is provably no single mechanism that is optimal for
+everything — Myerson–Satterthwaite: truthfulness (IC), budget balance,
+and voluntary participation cannot all hold in bilateral trade — so each
+resource gets the mechanism whose sacrificed property matters least
+there. Implemented in [`market.py`](../market.py); settlement always via
+`credits.py` (auction id recorded as the spend reason/reference).
+
+| Resource | Mechanism | Why this one | Sacrifices |
+|---|---|---|---|
+| Tasks: experiment runs, replication jobs, eval/export jobs | **Sealed-bid procurement (Vickrey reverse) auction** — commit (hash of price+nonce), reveal, lowest eligible bid wins, pays second price capped at reserve | Dominant-strategy truthful for sellers (bid your true cost); sealed bids stop bid-shading/front-running; reserve = buyer's max | budget balance (buyer pays information rent = second price) |
+| Inference tokens (fungible flow) | **Periodic batch double auction**, uniform clearing price | Budget-balanced, fair (one price), handles many small buyers/sellers; batching also thins manipulation vs continuous trading | exact truthfulness (approx. under competition) |
+| Capacity in a hardware class (forward hours) | **Constant-product AMM per class** (`ClassPool`: credits ↔ class units) | Always liquid in thin early markets where an order book sits empty; price automatically rises with utilisation — the §3.3 regulation becomes a curve, not an admin knob | price precision (slippage); LPs carry inventory risk |
+| Storage pinning (GB-months × replication factor) | Procurement auction per epoch (bid: price/GB-month at replication k, diverse-provider constraint) | Verifiable delivery (hash checks on retrieval) + reputation makes defaulting expensive | — |
+| Bandwidth / transfer | Bundled into compute-task auctions (combinatorial XOR bids: train+transfer+eval as one package price) or AMM units | Bundling internalises the WAN cost into the bid instead of surprising the buyer | combinatorial winner determination is NP-hard in general — keep bundles small (≤3 components) and goods-divisible |
+| Verification & review labour | Procurement auctions paid from the treasury fee pool (§3.3) | Verification is a public good; funding it from the 1% fee aligns payer (network) with beneficiary (everyone) | treasury governance of fee rate |
+| Data / papers / bounties | Bounty auctions (lit-review, data-prep, red-team tasks as procurement auctions); licence priced per artifact | Turns “existing knowledge” (LEVERS) into a priced task flow instead of goodwill | quality scoring needs the replication/receipt machinery |
+| Forward capacity (book epoch-hours ahead) | AMM + reservation premium: selling future class-hours early is exactly the early-provider epoch multiplier (§3.2) expressed as a forward price | Early supply de-risks the network and is paid for as such | delivery risk (mitigated: credits mint only on verified delivery) |
+
+Regulation shared by all venues:
+
+- **Sealed/commit–reveal bids** everywhere price is bid — no front-running
+  of visible orders; reveals are hash-checked (`SealedBidAuction.reveal`).
+- **Per-class price bands**: an epoch's clearing/AMM price may move only
+  ±x% vs the class index (VWAP of recent trades) — circuit-breaker halts
+  the epoch for review instead of letting a whale (or a bug) set prices.
+- **No self-trades/wash trading** (enforced in matching and in
+  `credits.issue_spend`); collusion detection via bid-pattern audits on
+  the signed ledger (all bids are attributable artifacts).
+- **Treasury as market maker of last resort**: the fee pool (§3.3) buys
+  idle capacity at the floor multiplier and sells scarce capacity at the
+  cap — the same bounded counter-cyclical policy as §3.3, expressed as
+  inventory instead of mint rates. The two dials are one policy.
+- **Settlement finality is scientific, not financial**: a won auction
+  pays on *verified delivery* (replication receipt / canary pass), so a
+  provider cannot win price and fail delivery without losing the
+  credits *and* reputation. Defaults are priced by the ledger.
+
+### 3.7 What this deliberately is not
 
 - **Not a token.** No chain, no emission schedule to speculate on, no
   external market to crash. Credits are an internal accounting unit
