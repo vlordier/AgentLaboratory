@@ -111,14 +111,14 @@ def _import_genai():
     except Exception as e:
         raise ImportError(
             "google.genai is not available; install the current SDK with "
-            "`pip install google-genai` (the deprecated legacy Gemini "
+            "`uv pip install google-genai` (the deprecated legacy Gemini "
             "SDK is no longer used)."
         ) from e
     genai = _genai
     if not hasattr(genai, "Client"):
         raise ImportError(
             "google.genai has no Client; install/upgrade the current SDK with "
-            "`pip install google-genai`."
+            "`uv pip install google-genai`."
         )
     return genai
 
@@ -178,7 +178,7 @@ def query_deepseekv3(prompt, system=None, api_key=None, attempt=0, temperature=0
         if not key:
             raise ValueError("Missing DeepSeek API key: pass api_key=... or set the DEEPSEEK_API_KEY environment variable.")
         if OpenAI is None:
-            raise ImportError("The openai package is not available; install it with `pip install openai`.")
+            raise ImportError("The openai package is not available; install it with `uv pip install openai`.")
         client = OpenAI(api_key=key, base_url="https://api.deepseek.com")
         response = client.chat.completions.create(
             model="deepseek-chat",
@@ -204,7 +204,7 @@ def query_qwen(prompt, system=None, api_key=None, attempt=0, temperature=0.0):
             or os.getenv("HUGGING_FACE_HUB_TOKEN")
         )
         if InferenceClient is None:
-            raise ImportError("The huggingface_hub package is not available; install it with `pip install huggingface_hub`.")
+            raise ImportError("The huggingface_hub package is not available; install it with `uv pip install huggingface_hub`.")
         client = InferenceClient(api_key=key)
         if system is not None:
             messages = [
@@ -233,7 +233,7 @@ def query_gpt4omini(prompt, system=None, api_key=None, attempt=0, temperature=0.
         if not key:
             raise ValueError("Missing OpenAI API key: pass api_key=... or set the OPENAI_API_KEY environment variable.")
         if OpenAI is None:
-            raise ImportError("The openai package is not available; install it with `pip install openai`.")
+            raise ImportError("The openai package is not available; install it with `uv pip install openai`.")
         if system is not None:
             messages = [
                 {"role": "system", "content": system},
@@ -258,7 +258,7 @@ def query_gpt4o(prompt, system=None, api_key=None, attempt=0, temperature=0.0):
         if not key:
             raise ValueError("Missing OpenAI API key: pass api_key=... or set the OPENAI_API_KEY environment variable.")
         if OpenAI is None:
-            raise ImportError("The openai package is not available; install it with `pip install openai`.")
+            raise ImportError("The openai package is not available; install it with `uv pip install openai`.")
         if system is not None:
             messages = [
                 {"role": "user", "content":system + prompt}]

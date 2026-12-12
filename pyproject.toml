@@ -62,6 +62,14 @@ dev = [
     "pytest>=8",
 ]
 
+# PEP 735: uv sync / uv run install this group by default, so
+# `uv run pytest -q` works (see AGENTS.md). Keep in sync with [project.optional-dependencies] dev.
+[dependency-groups]
+dev = [
+    "pip-audit>=2.7",
+    "pytest>=8",
+]
+
 [tool.setuptools]
 py-modules = [
     "agents",

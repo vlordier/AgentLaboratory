@@ -56,9 +56,27 @@ You can run Agent Laboratory against a fully local, OpenAI-compatible OLMoE serv
 
 ## 🖥️ Installation
 
-### Python venv option
+### uv option (recommended)
 
-* We recommend Python **3.12–3.13** (`.python-version` pins 3.13; dependencies support both)
+* We recommend Python **3.12–3.13** (`.python-version` pins 3.13; dependencies support both) managed with [uv](https://docs.astral.sh/uv/). Coding agents: see `AGENTS.md` — always use uv, never bare `pip`/`venv`.
+
+1. **Clone the GitHub Repository**:
+```bash
+git clone git@github.com:SamuelSchmidgall/AgentLaboratory.git
+cd AgentLaboratory
+```
+
+2. **Set up the environment and install dependencies** (`pyproject.toml` is the source of truth):
+```bash
+uv sync
+```
+
+3. **Run Agent Laboratory** through uv (the only CLI argument is `--yaml-location`; model/backend choices are YAML keys such as `llm-backend`):
+```bash
+uv run python3 ai_lab_repo.py --yaml-location experiment_configs/MATH_agentlab.yaml
+```
+
+### Python venv option (alternative)
 
 1. **Clone the GitHub Repository**: Begin by cloning the repository using the command:
 ```bash

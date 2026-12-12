@@ -1,0 +1,59 @@
+# AGENTS.md — instructions for coding agents working in this repo
+
+## Always use uv
+
+This project uses [uv](https://docs.astral.sh/uv/) for Python versions,
+environments, and dependencies. **Do not use `pip`, `python -m venv`, or
+global/system Python directly.**
+
+- One-time setup (creates `.venv` from `pyproject.toml`, respects
+  `.python-version` = 3.13):
+  ```bash
+  uv sync
+  ```
+- Run anything Python:
+  ```bash
+  uv run python3 ai_lab_repo.py --yaml-location experiment_configs/OLMoE_agentlab.yaml
+  uv run python3 -c "..."
+  ```
+- Run tests:
+  ```bash
+  uv run pytest -q
+  ```
+- Add a dependency (updates `pyproject.toml` + lockfile — `pyproject.toml`
+  is the source of truth, `requirements.txt` mirrors it):
+  ```bash
+  uv add <package>          # runtime dep
+  uv add --dev <package>    # dev/test dep
+  ```
+- Ad-hoc one-off tool/package without touching the project:
+  ```bash
+  uv run --with <package> <command>
+  uv pip install <package>  # only inside the uv-managed env (.venv)
+  ```
+- Compile/syntax check: `uv run python3 -m compileall -q .`
+
+Rules:
+
+- Never run bare `python`/`pip`/`pip install ...` or create venvs by hand —
+  always go through uv (`uv run ...`, `uv add ...`, `uv pip install ...`).
+- There is no `python` binary guaranteed; use `python3` via `uv run`.
+- Keep `pyproject.toml`/`uv.lock` and `requirements.txt` in sync when
+  changing dependencies (regenerate requirements from pyproject, don't
+  hand-freeze). Python range: 3.12–3.13 (see `requires-python`).
+- CI installs only light test deps; the full local env is `uv sync`.
+
+## Project notes
+
+- Entry point: `python3 ai_lab_repo.py --yaml-location <config.yaml>`
+  (only CLI flag is `--yaml-location`; models are YAML keys like
+  `llm-backend`). See `experiment_configs/` (`MATH_agentlab.yaml`,
+  `MATH_agentrxiv.yaml`, `OLMoE_agentlab.yaml`).
+- LLM backends go through `inference.query_model()`; local
+  OpenAI-compatible servers (OLMoE via vLLM/SGLang/llama.cpp) use the
+  `local/...` model prefix + `OLMOE_BASE_URL` env — see `docs/OLMOE.md`
+  and `scripts/serve_olmoe_*.sh`.
+- Keep the star-import surface stable (`from utils import *` is injected
+  into LLM-generated code) and the `query_model` signature unchanged.
+- Tests live in `tests/` (mocked, no network/API keys); run with
+  `uv run pytest -q` before committing.
