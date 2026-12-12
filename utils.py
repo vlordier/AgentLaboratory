@@ -1,16 +1,185 @@
+from __future__ import annotations
+
 import os, re
 import shutil
 import time
-import tiktoken, openai
 import subprocess, string
-from openai import OpenAI
-import google.generativeai as genai
-from huggingface_hub import InferenceClient
+from typing import Dict, List
+
+try:
+    import tiktoken
+except Exception:  # pragma: no cover - optional dependency
+    tiktoken = None
+
+try:
+    import openai
+    from openai import OpenAI
+except Exception:  # pragma: no cover - optional dependency
+    openai = None
+    OpenAI = None
+
+try:
+    from huggingface_hub import InferenceClient
+except Exception:  # pragma: no cover - optional dependency
+    InferenceClient = None
+
+# google.genai is imported lazily by _import_genai(); this placeholder
+# keeps the name importable via ``from utils import *``.
+try:
+    from google import genai
+except Exception:  # pragma: no cover - optional dependency
+    genai = None
+
+try:
+    import datasets
+except Exception:  # pragma: no cover - optional dependency
+    datasets = None
+
+__all__ = [
+    "query_deepseekv3",
+    "query_qwen",
+    "query_gpt4omini",
+    "query_gpt4o",
+    "query_gemini",
+    "query_gemini2p0",
+    "compile_latex",
+    "count_tokens",
+    "remove_figures",
+    "remove_directory",
+    "save_to_file",
+    "clip_tokens",
+    "extract_prompt",
+    "process_docs",
+    "process_results",
+    "is_equiv",
+    "clean_answer",
+    "remove_boxed",
+    "last_boxed_only_string",
+    "fix_fracs",
+    "fix_a_slash_b",
+    "remove_right_units",
+    "fix_sqrt",
+    "strip_string",
+    "os",
+    "re",
+    "shutil",
+    "time",
+    "tiktoken",
+    "openai",
+    "OpenAI",
+    "genai",
+    "subprocess",
+    "string",
+    "InferenceClient",
+    "datasets",
+    "Dict",
+    "List",
+]
+
+_DEFAULT_OLMOE_MODEL = "allenai/OLMoE-1B-7B-0125-Instruct"
+_TOKENIZER_CACHE = {}
 
 
-def query_deepseekv3(prompt, system, api_key, attempt=0, temperature=0.0):
+def _olmoe_model_name():
+    return os.getenv("OLMOE_MODEL") or _DEFAULT_OLMOE_MODEL
+
+
+def _is_olmoe_or_local(model):
+    if not isinstance(model, str) or not model.strip():
+        return False
+    name = model.strip()
+    return (
+        name.startswith("local/")
+        or name == _olmoe_model_name()
+        or "olmoe" in name.lower()
+    )
+
+
+def _wire_model_for_local(model):
+    name = model.strip()
+    if name.startswith("local/"):
+        return name[len("local/"):].strip() or _olmoe_model_name()
+    return name
+
+
+def _import_genai():
+    global genai
+    if genai is not None and hasattr(genai, "Client"):
+        return genai
     try:
-        client = OpenAI(api_key=api_key, base_url="https://api.deepseek.com")
+        from google import genai as _genai
+    except Exception as e:
+        raise ImportError(
+            "google.genai is not available; install the current SDK with "
+            "`pip install google-genai` (the deprecated legacy Gemini "
+            "SDK is no longer used)."
+        ) from e
+    genai = _genai
+    if not hasattr(genai, "Client"):
+        raise ImportError(
+            "google.genai has no Client; install/upgrade the current SDK with "
+            "`pip install google-genai`."
+        )
+    return genai
+
+
+def _load_transformers_tokenizer(wire_model):
+    """Lazily load (and cache, including failures) a HF tokenizer."""
+    if wire_model in _TOKENIZER_CACHE:
+        return _TOKENIZER_CACHE[wire_model]
+    tokenizer = None
+    try:
+        from transformers import AutoTokenizer
+
+        tokenizer = AutoTokenizer.from_pretrained(wire_model, trust_remote_code=False)
+    except Exception:
+        tokenizer = None
+    _TOKENIZER_CACHE[wire_model] = tokenizer
+    return tokenizer
+
+
+class _CharEncoding:
+    """Last-resort encode/decode (1 char == 1 token) if tiktoken is absent."""
+
+    def encode(self, text):
+        return list(text)
+
+    def decode(self, tokens):
+        return "".join(t if isinstance(t, str) else chr(t) for t in tokens)
+
+
+def _get_token_encoder(model="gpt-4"):
+    """Encoder for ``model``: transformers tokenizer for OLMoE/local models
+    (lazily, cached, only when it loads), else tiktoken, else char fallback."""
+    if _is_olmoe_or_local(model):
+        tokenizer = _load_transformers_tokenizer(_wire_model_for_local(model))
+        if tokenizer is not None:
+            return tokenizer
+    if tiktoken is not None:
+        for candidate in dict.fromkeys(
+            [_wire_model_for_local(model) if isinstance(model, str) else model, model]
+        ):
+            if not candidate:
+                continue
+            try:
+                return tiktoken.encoding_for_model(candidate)
+            except Exception:
+                continue
+        try:
+            return tiktoken.get_encoding("cl100k_base")
+        except Exception:
+            pass
+    return _CharEncoding()
+
+
+def query_deepseekv3(prompt, system=None, api_key=None, attempt=0, temperature=0.0):
+    try:
+        key = api_key or os.getenv("DEEPSEEK_API_KEY")
+        if not key:
+            raise ValueError("Missing DeepSeek API key: pass api_key=... or set the DEEPSEEK_API_KEY environment variable.")
+        if OpenAI is None:
+            raise ImportError("The openai package is not available; install it with `pip install openai`.")
+        client = OpenAI(api_key=key, base_url="https://api.deepseek.com")
         response = client.chat.completions.create(
             model="deepseek-chat",
             messages=[
@@ -21,14 +190,22 @@ def query_deepseekv3(prompt, system, api_key, attempt=0, temperature=0.0):
         )
         return response.choices[0].message.content
     except Exception as e:
-        print(f"Query qwen error: {e}")
+        print(f"Query deepseekv3 error: {e}")
         if attempt >= 10: return f"Your attempt to query deepseekv3 failed: {e}"
-        return query_deepseekv3(prompt, system, attempt+1)
+        return query_deepseekv3(prompt, system, api_key=api_key, attempt=attempt+1, temperature=temperature)
 
 
-def query_qwen(prompt, system, api_key, attempt=0, temperature=0.0):
+def query_qwen(prompt, system=None, api_key=None, attempt=0, temperature=0.0):
     try:
-        client = InferenceClient(api_key=api_key)
+        key = (
+            api_key
+            or os.getenv("HUGGINGFACE_API_KEY")
+            or os.getenv("HF_TOKEN")
+            or os.getenv("HUGGING_FACE_HUB_TOKEN")
+        )
+        if InferenceClient is None:
+            raise ImportError("The huggingface_hub package is not available; install it with `pip install huggingface_hub`.")
+        client = InferenceClient(api_key=key)
         if system is not None:
             messages = [
                 {"role": "system", "content": system},
@@ -46,15 +223,17 @@ def query_qwen(prompt, system, api_key, attempt=0, temperature=0.0):
         return completion.choices[0].message.content.strip()
     except Exception as e:
         print(f"Query qwen error: {e}")
-        if attempt >= 10: return f"Your attempt to inference gemini failed: {e}"
-        return query_qwen(prompt, system, attempt+1)
+        if attempt >= 10: return f"Your attempt to query qwen failed: {e}"
+        return query_qwen(prompt, system, api_key=api_key, attempt=attempt+1, temperature=temperature)
 
 
-def query_gpt4omini(prompt, system, api_key, attempt=0, temperature=0.0):
+def query_gpt4omini(prompt, system=None, api_key=None, attempt=0, temperature=0.0):
     try:
-        openai_api_key = api_key
-        openai.api_key = openai_api_key
-        os.environ["OPENAI_API_KEY"] = openai_api_key
+        key = api_key or os.getenv("OPENAI_API_KEY")
+        if not key:
+            raise ValueError("Missing OpenAI API key: pass api_key=... or set the OPENAI_API_KEY environment variable.")
+        if OpenAI is None:
+            raise ImportError("The openai package is not available; install it with `pip install openai`.")
         if system is not None:
             messages = [
                 {"role": "system", "content": system},
@@ -62,66 +241,88 @@ def query_gpt4omini(prompt, system, api_key, attempt=0, temperature=0.0):
         else:
             messages = [
                 {"role": "user", "content": prompt}]
-        client = OpenAI()
+        client = OpenAI(api_key=key)
         response = client.chat.completions.create(
             model="gpt-4o-mini", messages=messages, temperature=temperature).choices[0].message.content.strip()
         return response
     except Exception as e:
         print(f"Query 4o-mini error: {e}")
-        if attempt >= 10: return f"Your attempt to inference gemini failed: {e}"
-        return query_gpt4omini(prompt, system, attempt+1)
+        if attempt >= 10: return f"Your attempt to query gpt4omini failed: {e}"
+        return query_gpt4omini(prompt, system, api_key=api_key, attempt=attempt+1, temperature=temperature)
 
 
 
-def query_gpt4o(prompt, system, api_key, attempt=0, temperature=0.0):
+def query_gpt4o(prompt, system=None, api_key=None, attempt=0, temperature=0.0):
     try:
-        openai_api_key = api_key
-        openai.api_key = openai_api_key
-        os.environ["OPENAI_API_KEY"] = openai_api_key
+        key = api_key or os.getenv("OPENAI_API_KEY")
+        if not key:
+            raise ValueError("Missing OpenAI API key: pass api_key=... or set the OPENAI_API_KEY environment variable.")
+        if OpenAI is None:
+            raise ImportError("The openai package is not available; install it with `pip install openai`.")
         if system is not None:
             messages = [
                 {"role": "user", "content":system + prompt}]
         else:
             messages = [
                 {"role": "user", "content": prompt}]
-        client = OpenAI()
+        client = OpenAI(api_key=key)
         response = client.chat.completions.create(
             model="gpt-4o", messages=messages, temperature=temperature).choices[0].message.content.strip()
         return response
     except Exception as e:
-        print(f"Query gpr-4o error: {e}")
-        if attempt >= 10: return f"Your attempt to inference gemini failed: {e}"
-        return query_gpt4o(prompt, system, attempt+1)
+        print(f"Query gpt-4o error: {e}")
+        if attempt >= 10: return f"Your attempt to query gpt4o failed: {e}"
+        return query_gpt4o(prompt, system, api_key=api_key, attempt=attempt+1, temperature=temperature)
 
 
 
-def query_gemini(prompt, system, api_key, attempt=0, temperature=0.0):
+def _query_genai(wire_model, prompt, system, key, temperature):
+    genai_module = _import_genai()
+    client = genai_module.Client(api_key=key)
+    types = getattr(genai_module, "types", None)
+    config_kwargs = {}
+    if system is not None:
+        config_kwargs["system_instruction"] = system
+    if temperature is not None:
+        config_kwargs["temperature"] = temperature
+    config = (
+        types.GenerateContentConfig(**config_kwargs)
+        if types is not None and hasattr(types, "GenerateContentConfig")
+        else (config_kwargs or None)
+    )
+    response = client.models.generate_content(model=wire_model, contents=prompt, config=config)
+    return response.text.strip()
+
+
+def query_gemini(prompt, system=None, api_key=None, attempt=0, temperature=0.0):
     try:
-        genai.configure(api_key=api_key)
-        model = genai.GenerativeModel(model_name="gemini-1.5-pro", system_instruction=system)
-        response = model.generate_content(prompt, generation_config=genai.types.GenerationConfig(temperature=temperature)).text.strip()
+        key = api_key or os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
+        if not key:
+            raise ValueError("Missing Gemini API key: pass api_key=... or set the GEMINI_API_KEY environment variable.")
+        response = _query_genai("gemini-2.5-pro", prompt, system, key, temperature)
         time.sleep(1)
         return response
     except Exception as e:
         print(f"Gemini error: {e}")
-        if attempt >= 10: return f"Your attempt to inference gemini failed: {e}"
+        if attempt >= 10: return f"Your attempt to query gemini failed: {e}"
         time.sleep(1)
-        return query_gemini(prompt, system, attempt+1)
+        return query_gemini(prompt, system, api_key=api_key, attempt=attempt+1, temperature=temperature)
 
 
 
-def query_gemini2p0(prompt, system, api_key, attempt=0, temperature=0.0,):
+def query_gemini2p0(prompt, system=None, api_key=None, attempt=0, temperature=0.0,):
     try:
-        genai.configure(api_key=api_key)
-        model = genai.GenerativeModel(model_name="gemini-2.0-flash", system_instruction=system)
-        response = model.generate_content(prompt, generation_config=genai.types.GenerationConfig(temperature=temperature)).text.strip()
+        key = api_key or os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
+        if not key:
+            raise ValueError("Missing Gemini API key: pass api_key=... or set the GEMINI_API_KEY environment variable.")
+        response = _query_genai("gemini-2.5-flash", prompt, system, key, temperature)
         time.sleep(1)
         return response
     except Exception as e:
         print(f"Gemini error: {e}")
-        if attempt >= 10: return f"Your attempt to inference gemini failed: {e}"
+        if attempt >= 10: return f"Your attempt to query gemini2p0 failed: {e}"
         time.sleep(1)
-        return query_gemini2p0(prompt, system, attempt+1)
+        return query_gemini2p0(prompt, system, api_key=api_key, attempt=attempt+1, temperature=temperature)
 
 
 def compile_latex(latex_code, output_path, compile=True, timeout=30):
@@ -130,6 +331,12 @@ def compile_latex(latex_code, output_path, compile=True, timeout=30):
         "\\documentclass{article}\n\\usepackage{amsmath}\n\\usepackage{amssymb}\n\\usepackage{array}\n\\usepackage{algorithm}\n\\usepackage{algorithmicx}\n\\usepackage{algpseudocode}\n\\usepackage{booktabs}\n\\usepackage{colortbl}\n\\usepackage{color}\n\\usepackage{enumitem}\n\\usepackage{fontawesome5}\n\\usepackage{float}\n\\usepackage{graphicx}\n\\usepackage{hyperref}\n\\usepackage{listings}\n\\usepackage{makecell}\n\\usepackage{multicol}\n\\usepackage{multirow}\n\\usepackage{pgffor}\n\\usepackage{pifont}\n\\usepackage{soul}\n\\usepackage{sidecap}\n\\usepackage{subcaption}\n\\usepackage{titletoc}\n\\usepackage[symbol]{footmisc}\n\\usepackage{url}\n\\usepackage{wrapfig}\n\\usepackage{xcolor}\n\\usepackage{xspace}")
     #print(latex_code)
     dir_path = f"{output_path}/tex"
+    try:
+        os.makedirs(dir_path, exist_ok=True)
+    except OSError as e:
+        msg = f"[CODE EXECUTION ERROR]: Could not create directory {dir_path}: {e}"
+        print(msg)
+        return msg
     tex_file_path = os.path.join(dir_path, "temp.tex")
     # Write the LaTeX code to the .tex file in the specified directory
     with open(tex_file_path, "w") as f:
@@ -141,7 +348,7 @@ def compile_latex(latex_code, output_path, compile=True, timeout=30):
     # Compiling the LaTeX code using pdflatex with non-interactive mode and timeout
     try:
         result = subprocess.run(
-            ["pdflatex", "-interaction=nonstopmode", "temp.tex"],
+            ["pdflatex", "-interaction=nonstopmode", "-halt-on-error", "temp.tex"],
             check=True,                   # Raises a CalledProcessError on non-zero exit codes
             stdout=subprocess.PIPE,        # Capture standard output
             stderr=subprocess.PIPE,        # Capture standard error
@@ -152,6 +359,19 @@ def compile_latex(latex_code, output_path, compile=True, timeout=30):
         # If compilation is successful, return the success message
         return f"Compilation successful: {result.stdout.decode('utf-8')}"
 
+    except FileNotFoundError as e:
+        # pdflatex is not installed / not on PATH
+        msg = (
+            "[CODE EXECUTION ERROR]: pdflatex not found, so LaTeX compilation "
+            f"is unavailable. Install a TeX distribution (e.g. TeX Live or MiKTeX) "
+            f"and ensure pdflatex is on PATH. ({e})"
+        )
+        print(msg)
+        return msg
+    except OSError as e:
+        msg = f"[CODE EXECUTION ERROR]: Could not run pdflatex: {e}"
+        print(msg)
+        return msg
     except subprocess.TimeoutExpired:
         # If the compilation takes too long, return a timeout message
         return "[CODE EXECUTION ERROR]: Compilation timed out after {} seconds".format(timeout)
@@ -161,8 +381,13 @@ def compile_latex(latex_code, output_path, compile=True, timeout=30):
 
 
 def count_tokens(messages, model="gpt-4"):
-    enc = tiktoken.encoding_for_model(model)
-    num_tokens = sum([len(enc.encode(message["content"])) for message in messages])
+    enc = _get_token_encoder(model)
+    if isinstance(messages, str):
+        return len(enc.encode(messages))
+    num_tokens = 0
+    for message in messages:
+        content = message["content"] if isinstance(message, dict) else message
+        num_tokens += len(enc.encode(content if isinstance(content, str) else str(content)))
     return num_tokens
 
 def remove_figures():
@@ -195,10 +420,15 @@ def save_to_file(location, filename, data):
 
 
 def clip_tokens(messages, model="gpt-4", max_tokens=100000):
-    enc = tiktoken.encoding_for_model(model)
+    # OLMoE/local models have a small (4096-token) context: leave room for
+    # the completion by capping the prompt budget at 3072 tokens.
+    effective_max_tokens = max_tokens
+    if _is_olmoe_or_local(model):
+        effective_max_tokens = min(max_tokens, 3072)
+    enc = _get_token_encoder(model)
     total_tokens = sum([len(enc.encode(message["content"])) for message in messages])
 
-    if total_tokens <= max_tokens:
+    if total_tokens <= effective_max_tokens:
         return messages  # No need to clip if under the limit
 
     # Start removing tokens from the beginning
@@ -211,7 +441,7 @@ def clip_tokens(messages, model="gpt-4", max_tokens=100000):
     all_tokens = [token for message in tokenized_messages for token in message["content"]]
 
     # Remove tokens from the beginning
-    clipped_tokens = all_tokens[total_tokens - max_tokens:]
+    clipped_tokens = all_tokens[total_tokens - effective_max_tokens:]
 
     # Rebuild the clipped messages
     clipped_messages = []
@@ -237,11 +467,6 @@ def extract_prompt(text, word):
     code_blocks = re.findall(code_block_pattern, text, re.DOTALL)
     extracted_code = "\n".join(code_blocks).strip()
     return extracted_code
-
-from typing import Dict, List
-
-import datasets
-
 
 def process_docs(dataset: datasets.Dataset) -> datasets.Dataset:
     def _process_doc(doc: dict) -> dict:
@@ -441,7 +666,7 @@ def strip_string(string):
 
     # remove percentage
     string = string.replace("\\%", "")
-    string = string.replace("\%", "")  # noqa: W605
+    string = string.replace(r"\%", "")
 
     # " 0." equivalent to " ." and "{0." equivalent to "{." Alternatively, add "0" if "." is the start of the string
     string = string.replace(" .", " 0.")

@@ -14,3 +14,14 @@ state_saves/*
 __pycache__/*
 Figure*.png
 testrun.py
+MATH_research_dir/
+uploads/
+instance/
+*.db
+downloaded-paper.pdf
+_tmp_*.pdf
+agent_times_*.txt
+.env
+__pycache__/
+.venv/
+models/

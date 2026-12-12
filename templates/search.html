@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Search papers</title>
+</head>
+<body>
+  <h1>Search papers</h1>
+
+  {% with messages = get_flashed_messages() %}
+    {% if messages %}
+      <ul>
+        {% for message in messages %}
+          <li>{{ message }}</li>
+        {% endfor %}
+      </ul>
+    {% endif %}
+  {% endwith %}
+
+  <form action="{{ url_for('search') }}" method="get">
+    <label>
+      Query
+      <input type="text" name="q" value="{{ query }}">
+    </label>
+    <button type="submit">Search</button>
+  </form>
+
+  {% if papers %}
+    <ul>
+      {% for paper, score in papers %}
+        <li>
+          <a href="{{ url_for('view_pdf', paper_id=paper.id) }}">{{ paper.filename }}</a>
+          ({{ '%.3f' | format(score) }})
+        </li>
+      {% endfor %}
+    </ul>
+  {% elif query %}
+    <p>No results for "{{ query }}".</p>
+  {% endif %}
+
+  <p><a href="{{ url_for('index') }}">Back to papers</a></p>
+</body>
+</html>

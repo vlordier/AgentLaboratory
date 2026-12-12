@@ -1,6 +1,8 @@
-import PyPDF2
+import pypdf
 import threading
-from app import *
+# NOTE: `app` (Flask + SentenceTransformer) is imported lazily inside the
+# AgentRxiv branches that need it, so running without AgentRxiv never
+# imports/starts the Flask app.
 from agents import *
 from copy import copy
 from pathlib import Path
@@ -17,7 +19,7 @@ os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
 
 class LaboratoryWorkflow:
-    def __init__(self, research_topic, openai_api_key, max_steps=100, num_papers_lit_review=5, agent_model_backbone=f"{DEFAULT_LLM_BACKBONE}", notes=list(), human_in_loop_flag=None, compile_pdf=True, mlesolver_max_steps=3, papersolver_max_steps=5, paper_index=0, except_if_fail=False, parallelized=False, lab_dir=None, lab_index=0, agentRxiv=False, agentrxiv_papers=5):
+    def __init__(self, research_topic, openai_api_key, max_steps=100, num_papers_lit_review=5, agent_model_backbone=f"{DEFAULT_LLM_BACKBONE}", notes=list(), human_in_loop_flag=None, compile_pdf=True, mlesolver_max_steps=3, papersolver_max_steps=5, paper_index=0, except_if_fail=False, parallelized=False, lab_dir=None, lab_index=0, agentRxiv=False, agentrxiv_papers=5, lit_review_backend=None):
         """
         Initialize laboratory workflow
         @param research_topic: (str) description of research idea to explore
@@ -75,9 +77,46 @@ class LaboratoryWorkflow:
                     self.phase_models[subtask] = agent_model_backbone
         elif type(agent_model_backbone) == dict:
             # todo: check if valid
-            self.phase_models = agent_model_backbone
+            self.phase_models = dict(agent_model_backbone)
+            # Backward-compat alias: configs historically used
+            # "paper refinement" while the workflow looks up
+            # "report refinement" (and vice versa).
+            if "report refinement" not in self.phase_models and "paper refinement" in self.phase_models:
+                self.phase_models["report refinement"] = self.phase_models["paper refinement"]
+            if "paper refinement" not in self.phase_models and "report refinement" in self.phase_models:
+                self.phase_models["paper refinement"] = self.phase_models["report refinement"]
+            # Fill any missing subtask so phase lookups never KeyError;
+            # fall back to the lit-review/main model, then the default.
+            _fallback = self.phase_models.get("literature review") or next(iter(self.phase_models.values()), DEFAULT_LLM_BACKBONE)
+            for _phase, _subtasks in self.phases:
+                for _subtask in _subtasks:
+                    self.phase_models.setdefault(_subtask, _fallback)
+        if lit_review_backend:
+            self.phase_models["literature review"] = lit_review_backend
+        self.lit_review_backend = lit_review_backend
 
-        self.human_in_loop_flag = human_in_loop_flag
+        if human_in_loop_flag is None:
+            self.human_in_loop_flag = {
+                "literature review":      False,
+                "plan formulation":       False,
+                "data preparation":       False,
+                "running experiments":    False,
+                "results interpretation": False,
+                "report writing":         False,
+                "report refinement":      False,
+            }
+        else:
+            # Merge over all-False defaults so missing keys don't KeyError.
+            self.human_in_loop_flag = {
+                "literature review":      False,
+                "plan formulation":       False,
+                "data preparation":       False,
+                "running experiments":    False,
+                "results interpretation": False,
+                "report writing":         False,
+                "report refinement":      False,
+            }
+            self.human_in_loop_flag.update(human_in_loop_flag)
 
         self.statistics_per_phase = {
             "literature review":      {"time": 0.0, "steps": 0.0,},
@@ -91,13 +130,42 @@ class LaboratoryWorkflow:
 
         self.save = True
         self.verbose = True
-        self.reviewers = ReviewersAgent(model=self.model_backbone, notes=self.notes, openai_api_key=self.openai_api_key)
-        self.phd = PhDStudentAgent(model=self.model_backbone, notes=self.notes, max_steps=self.max_steps, openai_api_key=self.openai_api_key)
-        self.postdoc = PostdocAgent(model=self.model_backbone, notes=self.notes, max_steps=self.max_steps, openai_api_key=self.openai_api_key)
-        self.professor = ProfessorAgent(model=self.model_backbone, notes=self.notes, max_steps=self.max_steps, openai_api_key=self.openai_api_key)
-        self.ml_engineer = MLEngineerAgent(model=self.model_backbone, notes=self.notes, max_steps=self.max_steps, openai_api_key=self.openai_api_key)
-        self.sw_engineer = SWEngineerAgent(model=self.model_backbone, notes=self.notes, max_steps=self.max_steps, openai_api_key=self.openai_api_key)
+        _main_model = self._model_for_phase("literature review")
+        self.reviewers = ReviewersAgent(model=_main_model, notes=self.notes, openai_api_key=self.openai_api_key)
+        self.phd = PhDStudentAgent(model=_main_model, notes=self.notes, max_steps=self.max_steps, openai_api_key=self.openai_api_key)
+        self.postdoc = PostdocAgent(model=_main_model, notes=self.notes, max_steps=self.max_steps, openai_api_key=self.openai_api_key)
+        self.professor = ProfessorAgent(model=_main_model, notes=self.notes, max_steps=self.max_steps, openai_api_key=self.openai_api_key)
+        self.ml_engineer = MLEngineerAgent(model=_main_model, notes=self.notes, max_steps=self.max_steps, openai_api_key=self.openai_api_key)
+        self.sw_engineer = SWEngineerAgent(model=_main_model, notes=self.notes, max_steps=self.max_steps, openai_api_key=self.openai_api_key)
 
+    def _model_for_phase(self, phase):
+        """Resolve the model for a phase from a str or dict backbone.
+
+        Falls back (in order) to the phase alias, the lit-review/main
+        model, MODEL in phase_models, then DEFAULT_LLM_BACKBONE, so a
+        plain string backbone (or a sparse dict) never KeyErrors.
+        """
+        if isinstance(self.model_backbone, str):
+            return self.model_backbone
+        models = self.phase_models if isinstance(getattr(self, "phase_models", None), dict) else {}
+        if phase in models:
+            return models[phase]
+        _aliases = {"report refinement": "paper refinement", "paper refinement": "report refinement"}
+        _alias = _aliases.get(phase)
+        if _alias and _alias in models:
+            return models[_alias]
+        if isinstance(self.model_backbone, dict):
+            if phase in self.model_backbone:
+                return self.model_backbone[phase]
+            if _alias and _alias in self.model_backbone:
+                return self.model_backbone[_alias]
+        if "literature review" in models:
+            return models["literature review"]
+        if models:
+            return next(iter(models.values()))
+        if isinstance(self.model_backbone, dict) and self.model_backbone:
+            return next(iter(self.model_backbone.values()))
+        return DEFAULT_LLM_BACKBONE
 
     def set_model(self, model):
         self.set_agent_attr("model", model)
@@ -150,9 +218,7 @@ class LaboratoryWorkflow:
                 else:
                     if self.verbose: print(f"{'&'*30}\nBeginning subtask: {subtask}\n{'&'*30}")
                 if type(self.phase_models) == dict:
-                    if subtask in self.phase_models:
-                        self.set_model(self.phase_models[subtask])
-                    else: self.set_model(f"{DEFAULT_LLM_BACKBONE}")
+                    self.set_model(self._model_for_phase(subtask))
                 if (subtask not in self.phase_status or not self.phase_status[subtask]) and subtask == "literature review":
                     repeat = True
                     while repeat: repeat = self.literature_review()
@@ -248,7 +314,7 @@ class LaboratoryWorkflow:
         # instantiate mle-solver
         from papersolver import PaperSolver
         self.reference_papers = []
-        solver = PaperSolver(notes=report_notes, max_steps=self.papersolver_max_steps, plan=self.phd.plan, exp_code=self.phd.results_code, exp_results=self.phd.exp_results, insights=self.phd.interpretation, lit_review=self.phd.lit_review, ref_papers=self.reference_papers, topic=research_topic, openai_api_key=self.openai_api_key, llm_str=self.model_backbone["report writing"], compile_pdf=compile_pdf, save_loc=self.lab_dir)
+        solver = PaperSolver(notes=report_notes, max_steps=self.papersolver_max_steps, plan=self.phd.plan, exp_code=self.phd.results_code, exp_results=self.phd.exp_results, insights=self.phd.interpretation, lit_review=self.phd.lit_review, ref_papers=self.reference_papers, topic=self.research_topic, openai_api_key=self.openai_api_key, llm_str=self._model_for_phase("report writing"), compile_pdf=self.compile_pdf, save_loc=self.lab_dir)
         # run initialization for solver
         solver.initial_solve()
         # run solver for N mle optimization steps
@@ -316,7 +382,7 @@ class LaboratoryWorkflow:
         experiment_notes = [_note["note"] for _note in self.ml_engineer.notes if "running experiments" in _note["phases"]]
         experiment_notes = f"Notes for the task objective: {experiment_notes}\n" if len(experiment_notes) > 0 else ""
         # instantiate mle-solver
-        solver = MLESolver(dataset_code=self.ml_engineer.dataset_code, notes=experiment_notes, insights=self.ml_engineer.lit_review_sum, max_steps=self.mlesolver_max_steps, plan=self.ml_engineer.plan, openai_api_key=self.openai_api_key, llm_str=self.model_backbone["running experiments"])
+        solver = MLESolver(dataset_code=self.ml_engineer.dataset_code, notes=experiment_notes, insights=self.ml_engineer.lit_review_sum, max_steps=self.mlesolver_max_steps, plan=self.ml_engineer.plan, openai_api_key=self.openai_api_key, llm_str=self._model_for_phase("running experiments"))
         # run initialization for solver
         solver.initial_solve()
         # run solver for N mle optimization steps
@@ -603,7 +669,7 @@ class AgentRxiv:
     @staticmethod
     def read_pdf_pypdf2(pdf_path):
         with open(pdf_path, 'rb') as pdf_file:
-            reader = PyPDF2.PdfReader(pdf_file)
+            reader = pypdf.PdfReader(pdf_file)
             text = ''
             for page_num in range(len(reader.pages)):
                 page = reader.pages[page_num]
@@ -615,6 +681,7 @@ class AgentRxiv:
         url = f'http://127.0.0.1:{5000 + self.lab_index}/api/search?q={search_query}'
         return_str = str()
         try:
+            from app import app, update_papers_from_uploads
             with app.app_context():
                 update_papers_from_uploads()
             response = requests.get(url)
@@ -647,6 +714,7 @@ class AgentRxiv:
         return return_str
 
     def run_server(self, port):
+        from app import run_app
         run_app(port=port)
 
 
@@ -671,16 +739,21 @@ def parse_yaml(yaml_file_loc):
     if "copilot_mode" in agentlab_data: parser.copilot_mode = agentlab_data["copilot_mode"]
     else: parser.copilot_mode = False
     if 'load-previous' in agentlab_data: parser.load_previous = agentlab_data["load-previous"]
+    elif 'load-existing' in agentlab_data: parser.load_previous = agentlab_data["load-existing"]
     else: parser.load_previous = False
+    parser.load_existing = parser.load_previous
     if 'research-topic' in agentlab_data: parser.research_topic = agentlab_data["research-topic"]
+    else: parser.research_topic = None
     if 'api-key' in agentlab_data: parser.api_key = agentlab_data["api-key"]
+    else: parser.api_key = None
     if 'deepseek-api-key' in agentlab_data: parser.deepseek_api_key = agentlab_data["deepseek-api-key"]
+    else: parser.deepseek_api_key = None
     if 'compile-latex' in agentlab_data: parser.compile_latex = agentlab_data["compile-latex"]
     else: parser.compile_latex = True
     if 'llm-backend' in agentlab_data: parser.llm_backend = agentlab_data["llm-backend"]
     else: parser.llm_backend = "o3-mini"
     if 'lit-review-backend' in agentlab_data: parser.lit_review_backend = agentlab_data["lit-review-backend"]
-    else: parser.lit_review_backend = "gpt-4o-mini"
+    else: parser.lit_review_backend = None  # unset -> fall back to llm-backend in __main__
     if 'language' in agentlab_data: parser.language = agentlab_data["language"]
     else: parser.language = "English"
     if 'num-papers-lit-review' in agentlab_data: parser.num_papers_lit_review = agentlab_data["num-papers-lit-review"]
@@ -724,7 +797,8 @@ if __name__ == "__main__":
     except_if_fail = args.except_if_fail.lower() == "true" if type(args.except_if_fail) == str else args.except_if_fail
     agentRxiv = args.agentRxiv.lower() == "true" if type(args.agentRxiv) == str else args.agentRxiv
     construct_agentRxiv = args.construct_agentRxiv.lower() == "true" if type(args.construct_agentRxiv) == str else args.construct_agentRxiv
-    lab_index = int(args.lab_index) if type(args.construct_agentRxiv) == str else args.lab_index
+    lab_index = int(args.lab_index) if type(args.lab_index) == str else args.lab_index
+    lit_review_backend = getattr(args, "lit_review_backend", None) or llm_backend
 
     try: num_papers_to_write = int(args.num_papers_to_write.lower()) if type(args.num_papers_to_write) == str else args.num_papers_to_write
     except Exception: raise Exception("args.num_papers_lit_review must be a valid integer!")
@@ -739,12 +813,34 @@ if __name__ == "__main__":
         print("="*20 , f"RUNNING {num_parallel_labs} LABS IN PARALLEL", "="*20)
     else: num_parallel_labs = 0
 
-    api_key = (os.getenv('OPENAI_API_KEY') or args.api_key) if (hasattr(args, 'api_key') or os.getenv('OPENAI_API_KEY')) else None
-    deepseek_api_key = (os.getenv('DEEPSEEK_API_KEY') or args.deepseek_api_key) if (hasattr(args, 'deepseek_api_key') or os.getenv('DEEPSEEK_API_KEY')) else None
-    if api_key is not None and os.getenv('OPENAI_API_KEY') is None: os.environ["OPENAI_API_KEY"] = args.api_key
-    if deepseek_api_key is not None and os.getenv('DEEPSEEK_API_KEY') is None: os.environ["DEEPSEEK_API_KEY"] = args.deepseek_api_key
+    # Key resolution: env vars win; placeholder strings in YAML do not
+    # count as real keys. Only require a key the selected backend needs:
+    # local/OLMoE (incl. plain allenai/OLMoE via OLMOE_MODEL) and
+    # deepseek-only setups must not trip the OpenAI placeholder check.
+    def _needs_openai_key(model):
+        if not model or not isinstance(model, str): return False
+        _m = model.lower()
+        if _m.startswith("local/") or "olmoe" in _m or "ollama" in _m or "localhost" in _m: return False
+        if "deepseek" in _m or "claude" in _m or "gemini" in _m: return False
+        return True
+    def _needs_deepseek_key(model):
+        return isinstance(model, str) and "deepseek" in model.lower()
+    _env_openai_key = os.getenv('OPENAI_API_KEY')
+    _env_deepseek_key = os.getenv('DEEPSEEK_API_KEY')
+    _yaml_api_key = getattr(args, 'api_key', None)
+    _yaml_deepseek_key = getattr(args, 'deepseek_api_key', None)
+    # Env vars satisfy the placeholder check even if YAML still has it.
+    if _yaml_api_key == "OPENAI-API-KEY-HERE" and not _env_openai_key and (_needs_openai_key(llm_backend) or _needs_openai_key(lit_review_backend)):
+        raise ValueError("api-key in the YAML config is still the placeholder 'OPENAI-API-KEY-HERE'. Replace it with a real OpenAI API key or set the OPENAI_API_KEY environment variable (not needed for local/OLMoE or deepseek-only backends).")
+    api_key = _env_openai_key or (None if _yaml_api_key in (None, "", "OPENAI-API-KEY-HERE", "DEEPSEEK-API-KEY-HERE") else _yaml_api_key)
+    deepseek_api_key = _env_deepseek_key or (None if _yaml_deepseek_key in (None, "", "OPENAI-API-KEY-HERE", "DEEPSEEK-API-KEY-HERE") else _yaml_deepseek_key)
+    if api_key is not None and _env_openai_key is None: os.environ["OPENAI_API_KEY"] = api_key
+    if deepseek_api_key is not None and _env_deepseek_key is None: os.environ["DEEPSEEK_API_KEY"] = deepseek_api_key
 
-    if not api_key and not deepseek_api_key: raise ValueError("API key must be provided via --api-key / -deepseek-api-key or the OPENAI_API_KEY / DEEPSEEK_API_KEY environment variable.")
+    if (_needs_openai_key(llm_backend) or _needs_openai_key(lit_review_backend)) and not api_key:
+        raise ValueError("An OpenAI API key is required for the selected llm-backend/lit-review-backend. Provide api-key in the YAML config or set the OPENAI_API_KEY environment variable.")
+    if (_needs_deepseek_key(llm_backend) or _needs_deepseek_key(lit_review_backend)) and not deepseek_api_key and not api_key:
+        raise ValueError("A DeepSeek API key is required for the selected backend. Provide deepseek-api-key in the YAML config or set the DEEPSEEK_API_KEY environment variable.")
 
     if human_mode or args.research_topic is None: research_topic = input("Please name an experiment idea for AgentLaboratory to perform: ")
     else: research_topic = args.research_topic
@@ -772,21 +868,24 @@ if __name__ == "__main__":
     }
 
     agent_models = {
-        "literature review":      llm_backend,
+        "literature review":      lit_review_backend,
         "plan formulation":       llm_backend,
         "data preparation":       llm_backend,
         "running experiments":    llm_backend,
         "report writing":         llm_backend,
         "results interpretation": llm_backend,
+        "report refinement":      llm_backend,
+        # Backward-compat alias (workflow historically looked up the former name):
         "paper refinement":       llm_backend,
     }
     if parallel_labs:
         remove_figures()
-        GLOBAL_AGENTRXIV = AgentRxiv()
+        if agentRxiv: GLOBAL_AGENTRXIV = AgentRxiv()
         remove_directory(f"{RESEARCH_DIR_PATH}")
         os.mkdir(os.path.join(".", f"{RESEARCH_DIR_PATH}"))
         from concurrent.futures import ThreadPoolExecutor, as_completed
-        if not compile_pdf: raise Exception("PDF compilation must be used with agentRxiv!")
+        # NOTE: compile_pdf is not required for parallel labs; it only
+        # controls PDF compilation inside the paper solver.
         def run_lab(parallel_lab_index):
             time_str = str()
             time_now = time.time()
@@ -810,8 +909,9 @@ if __name__ == "__main__":
                     lab_index=parallel_lab_index,
                     except_if_fail=except_if_fail,
                     lab_dir=lab_dir,
-                    agentRxiv=True,
-                    agentrxiv_papers=args.agentrxiv_papers
+                    agentRxiv=agentRxiv,
+                    agentrxiv_papers=args.agentrxiv_papers,
+                    lit_review_backend=lit_review_backend
                 )
                 lab_instance.perform_research()
                 time_str += str(time.time() - time_now) + " | "
@@ -824,8 +924,6 @@ if __name__ == "__main__":
             for future in as_completed(futures):
                 try: future.result()
                 except Exception as e: print(f"Error in lab: {e}")
-
-        raise NotImplementedError("Todo: implement parallel labs")
     else:
         # remove previous files
         remove_figures()
@@ -854,7 +952,9 @@ if __name__ == "__main__":
                 mlesolver_max_steps=mlesolver_max_steps,
                 paper_index=_paper_index,
                 except_if_fail=except_if_fail,
-                agentRxiv=False,
+                agentRxiv=agentRxiv,
+                agentrxiv_papers=args.agentrxiv_papers,
+                lit_review_backend=lit_review_backend,
                 lab_index=lab_index,
                 lab_dir=f"./{lab_direct}"
             )

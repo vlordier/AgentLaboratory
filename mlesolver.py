@@ -159,8 +159,8 @@ def get_score(outlined_plan, code, code_return, REWARD_MODEL_LLM, attempts=3, op
             performance = float(performance)
             return performance, f"The performance of your submission is: {performance}", True
         except Exception as e:
-            return None, str(e), False
-    return 0, e
+            continue
+    return 0, str(e), False
 
 
 def code_repair(code, error, ctype, REPAIR_LLM, openai_api_key=None):
@@ -460,36 +460,6 @@ class MLESolver:
         for _index in range(len(code)):
             codestr += f"{_index} |{code[_index]}\n"
         return codestr
-
-    def feedback(self, code_return):
-        """
-        Provide execution feedback after command is run
-        @param code_return: (str) return from code execution
-        @return: (str) feedback string
-        """
-        if code_return is not None:
-            code_str = self.generate_code_lines(self.code_lines)
-            if "[CODE EXECUTION ERROR]" in code_return:
-                if not self.supress_print: print(f"@@@@ ERROR")  # , {code_return.replace('\n', '')}")
-                reflect_prompt = f"This is your code: {code_str}\n\nYour code returned the following error {code_return}. Please provide a detailed reflection on why this error was returned, which lines in the code caused this error, and exactly (line by line) how you hope to fix this in the next update. This step is mostly meant to reflect in order to help your future self fix the error better. Do not provide entirely new code but provide suggestions on how to fix the bug using LINE EDITS."
-            elif os.path.exists("submission.csv"):
-                self.prev_working_code = copy(self.code_lines)
-                grade_return = get_score(self.plan, "\n".join(self.prev_working_code), code_return, openai_api_key=self.openai_api_key)[0]
-                if not self.supress_print: print(f"@@@@ SUBMISSION: model score {grade_return}", REWARD_MODEL_LLM=self.llm_str)
-                f"Your code was properly submitted and you have just received a grade for your model.\nYour score was {grade_return}.\n\n"
-                reflect_prompt = f"This is your code: {code_str}\n\nYour code successfully returned a submission csv. Consider further improving your technique through advanced learning techniques, data augmentation, or hyperparamter tuning to increase the score. Please provide a detailed reflection on how to improve your performance, which lines in the code could be improved upon, and exactly (line by line) how you hope to improve this in the next update. This step is mostly meant to reflect in order to help your future self."
-
-                for file in os.listdir("."):
-                    if file.endswith(".csv"):
-                        os.system(f"rm {file}")
-            else:
-                if not self.supress_print: print("@@@@ No return")
-                reflect_prompt = f"This is your code: {code_str}\n\nYour code did not return an error, but also did not successfully submit a submission csv file. Please reflect on how you can improve your submission for the next cycle to submit a file and obtain a high score."
-        elif not self.should_execute_code:
-            code_return = "No changes were made to the code."
-            reflect_prompt = "Reflect on your future plans and next steps to improve the code."
-        reflection = self.reflection(reflect_prompt, code_str, code_return)
-        return f"Code return: {code_return}\n\nReflection: {reflection}"
 
     def reflection(self, reflect_prompt, code_str, code_return):
         """

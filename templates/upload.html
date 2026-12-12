@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Upload a paper</title>
+</head>
+<body>
+  <h1>Upload a paper</h1>
+
+  {% with messages = get_flashed_messages() %}
+    {% if messages %}
+      <ul>
+        {% for message in messages %}
+          <li>{{ message }}</li>
+        {% endfor %}
+      </ul>
+    {% endif %}
+  {% endwith %}
+
+  <form action="{{ url_for('upload') }}" method="post" enctype="multipart/form-data">
+    <label>
+      PDF file
+      <input type="file" name="pdf" accept=".pdf" required>
+    </label>
+    <button type="submit">Upload</button>
+  </form>
+
+  <p><a href="{{ url_for('index') }}">Back to papers</a></p>
+</body>
+</html>

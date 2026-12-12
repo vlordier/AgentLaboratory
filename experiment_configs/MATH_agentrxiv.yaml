@@ -23,6 +23,8 @@ agentrxiv-papers: 5
 num-papers-to-write: 40
 # Do you want to run multiple agent labs in parallel?
 parallel-labs: False
+# Enable AgentRxiv so labs can search/build on papers in uploads/ (parser keys on 'agentRxiv')
+agentRxiv: true
 
 # Total mle-solver steps per lab
 mlesolver-max-steps: 3

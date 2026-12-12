@@ -1,6 +1,8 @@
 from utils import *
 
 import os
+import shutil
+import tempfile
 import time
 import arxiv
 import io, sys
@@ -120,7 +122,9 @@ class HFDataSearch:
         ds_size_info = list()
         for i in top_indices:
             try:
-                dbuilder = load_dataset_builder(self.ds[i]["id"], trust_remote_code=True).info
+                # datasets>=3 removed script datasets; do not request
+                # remote-code execution when building the dataset.
+                dbuilder = load_dataset_builder(self.ds[i]["id"]).info
             except Exception as e:
                 has_test_set.append(False)
                 has_train_set.append(False)
@@ -262,37 +266,78 @@ class ArxivSearch:
     def retrieve_full_paper_text(self, query, MAX_LEN=50000):
         pdf_text = str()
         paper = next(arxiv.Client().results(arxiv.Search(id_list=[query])))
-        # Download the PDF to the PWD with a custom filename.
-        paper.download_pdf(filename="downloaded-paper.pdf")
-        # creating a pdf reader object
-        reader = PdfReader('downloaded-paper.pdf')
-        # Iterate over all the pages
-        for page_number, page in enumerate(reader.pages, start=1):
-            # Extract text from the page
-            try:
-                text = page.extract_text()
-            except Exception as e:
-                os.remove("downloaded-paper.pdf")
-                time.sleep(2.0)
-                return "EXTRACTION FAILED"
+        # Download the PDF into a per-call temporary directory instead of
+        # the process working directory, so concurrent calls cannot
+        # collide on a shared "downloaded-paper.pdf".
+        workdir = tempfile.mkdtemp(prefix="agentrxiv_paper_")
+        pdf_path = os.path.join(workdir, "downloaded-paper.pdf")
+        try:
+            paper.download_pdf(filename=pdf_path)
+            # creating a pdf reader object
+            reader = PdfReader(pdf_path)
+            # Iterate over all the pages
+            for page_number, page in enumerate(reader.pages, start=1):
+                # Extract text from the page
+                try:
+                    text = page.extract_text()
+                except Exception as e:
+                    time.sleep(2.0)
+                    return "EXTRACTION FAILED"
 
-            # Do something with the text (e.g., print it)
-            pdf_text += f"--- Page {page_number} ---"
-            pdf_text += text
-            pdf_text += "\n"
-        os.remove("downloaded-paper.pdf")
-        time.sleep(2.0)
-        return pdf_text[:MAX_LEN]
+                # Do something with the text (e.g., print it)
+                pdf_text += f"--- Page {page_number} ---"
+                pdf_text += text
+                pdf_text += "\n"
+            time.sleep(2.0)
+            return pdf_text[:MAX_LEN]
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
 
 
 # Set the non-interactive backend early in the module
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 
-def worker_run_code(code_str, output_queue):
+# Environment variables matching these patterns hold secrets and must never
+# be visible to executed (LLM-generated) code: anything ending in
+# ``_API_KEY``, anything starting with OPENAI / ANTHROPIC / DEEPSEEK /
+# GEMINI, and HF_TOKEN.  Ordinary variables such as PATH and HOME are kept.
+_SECRET_ENV_PREFIXES = ("OPENAI", "ANTHROPIC", "DEEPSEEK", "GEMINI", "HF_TOKEN")
+
+def _is_secret_env_key(key):
+    upper = key.upper()
+    return upper.endswith("_API_KEY") or upper.startswith(_SECRET_ENV_PREFIXES)
+
+def _scrubbed_env(environ=None):
+    """Return a copy of ``environ`` (default: os.environ) without secrets."""
+    source = os.environ if environ is None else environ
+    return {k: v for k, v in source.items() if not _is_secret_env_key(k)}
+
+def worker_run_code(code_str, output_queue, env=None, workdir=None):
+    # Residual risk: this still exec()s LLM-generated code in-process in the
+    # worker.  Env scrubbing + an isolated per-call working directory are
+    # the mitigation here, not a full sandbox rewrite.
     output_capture = io.StringIO()
     sys.stdout = output_capture
+    _cleanup_dir = None
+    _orig_cwd = None
     try:
+        # Scrub secrets from the child's environment before exec'ing any
+        # generated code, so executed code cannot read API keys/tokens
+        # (PATH, HOME, etc. are preserved by _scrubbed_env).
+        scrubbed = _scrubbed_env(env if env is not None else os.environ)
+        os.environ.clear()
+        os.environ.update(scrubbed)
+        # Keep the caller's directory importable (e.g. for
+        # ``from utils import *``) after switching to the isolated workdir.
+        _cwd = os.getcwd()
+        _orig_cwd = _cwd
+        if _cwd not in sys.path:
+            sys.path.insert(0, _cwd)
+        if workdir is None:
+            workdir = tempfile.mkdtemp(prefix="agentrxiv_exec_")
+            _cleanup_dir = workdir
+        os.chdir(workdir)
         # Create a globals dictionary with __name__ set to "__main__"
         globals_dict = {"__name__": "__main__"}
         exec(code_str, globals_dict)
@@ -301,9 +346,20 @@ def worker_run_code(code_str, output_queue):
         traceback.print_exc(file=output_capture)
     finally:
         sys.stdout = sys.__stdout__
+        if _orig_cwd is not None:
+            try:
+                os.chdir(_orig_cwd)
+            except OSError:
+                pass
+        if _cleanup_dir is not None:
+            shutil.rmtree(_cleanup_dir, ignore_errors=True)
     output_queue.put(output_capture.getvalue())
 
 def execute_code(code_str, timeout=600, MAX_LEN=1000):
+    # Residual risk: this still exec()s LLM-generated code (in a child
+    # process).  The mitigations in scope are scrubbing secrets from the
+    # child environment and running in a per-call temporary working
+    # directory -- not a full sandbox rewrite.
     #code_str = code_str.replace("\\n", "\n")
     code_str = "from utils import *\n" + code_str
     if "load_dataset('pubmed" in code_str:
@@ -311,15 +367,27 @@ def execute_code(code_str, timeout=600, MAX_LEN=1000):
     if "exit(" in code_str:
         return "[CODE EXECUTION ERROR] The exit() command is not allowed you must remove this."
     output_queue = multiprocessing.Queue()
-    proc = multiprocessing.Process(target=worker_run_code, args=(code_str, output_queue))
-    proc.start()
-    proc.join(timeout)
-    if proc.is_alive():
-        proc.terminate()  # Forcefully kill the process
-        proc.join()
-        return (f"[CODE EXECUTION ERROR]: Code execution exceeded the timeout limit of {timeout} seconds. "
-                "You must reduce the time complexity of your code.")
-    else:
-        if not output_queue.empty(): output = output_queue.get()
-        else: output = ""
-        return output
+    # Pass a scrubbed copy of the environment to the child; the worker also
+    # re-scrubs its own os.environ before exec'ing generated code.
+    child_env = _scrubbed_env()
+    # Per-call temp working directory: avoids collisions (e.g. on
+    # downloaded-paper.pdf, figures, scratch files) in the shared CWD.
+    workdir = tempfile.mkdtemp(prefix="agentrxiv_exec_")
+    proc = multiprocessing.Process(target=worker_run_code, args=(code_str, output_queue, child_env, workdir))
+    try:
+        proc.start()
+        proc.join(timeout)
+        if proc.is_alive():
+            proc.terminate()  # Forcefully kill the process
+            proc.join(timeout=5)
+            if proc.is_alive():
+                proc.kill()
+                proc.join()
+            return (f"[CODE EXECUTION ERROR]: Code execution exceeded the timeout limit of {timeout} seconds. "
+                    "You must reduce the time complexity of your code.")
+        else:
+            if not output_queue.empty(): output = output_queue.get()
+            else: output = ""
+            return output
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)

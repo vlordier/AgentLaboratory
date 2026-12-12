@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-    【English | <a href="readme/README-chinese.md">中文</a> | <a href="readme/README-japanese.md">日本語</a> | <a href="readme/README-korean.md">한국어</a> | <a href="readme/README-filipino.md">Filipino</a> | <a href="readme/README-french.md">Français</a> | <a href="readme/README-slovak.md">Slovenčina</a> | <a href="readme/README-portugese.md">Português</a> | <a href="readme/README-spanish.md">Español</a> | <a href="readme/README-turkish.md">Türkçe</a> | <a href="readme/README-hindi.md">हिंदी</a> | <a href="readme/README-bengali.md">বাংলা</a> | <a href="readme/README-vietnamese.md">Tiếng Việt</a> | <a href="readme/README-russian.md">Русский</a> | <a href="readme/README-arabic.md">العربية</a> | <a href="readme/README-farsi.md">فارسی</a> | <a href="readme/README-italian.md">Italiano</a>】
+    【English | <a href="readme/README-chinese.md">中文</a> | <a href="readme/README-japanese.md">日本語</a> | <a href="readme/README-korean.md">한국어</a> | <a href="readme/README-filipino.md">Filipino</a> | <a href="readme/README-french.md">Français</a> | <a href="readme/README-slovak.md">Slovenčina</a> | <a href="readme/README-portugues.md">Português</a> | <a href="readme/README-spanish.md">Español</a> | <a href="readme/README-turkish.md">Türkçe</a> | <a href="readme/README-hindi.md">हिंदी</a> | <a href="readme/README-bengali.md">বাংলা</a> | <a href="readme/README-vietnamese.md">Tiếng Việt</a> | <a href="readme/README-russian.md">Русский</a> | <a href="readme/README-arabic.md">العربية</a> | <a href="readme/README-farsi.md">فارسی</a> | <a href="readme/README-italian.md">Italiano</a>】
 </p>
 
 <p align="center">
@@ -42,16 +42,23 @@
 
 ### 👾 Currently supported models
 
-* **OpenAI**: o1, o1-preview, o1-mini, gpt-4o, o3-mini
+* **OpenAI**: gpt-4o, gpt-4o-mini, o3-mini, o1
+* **Anthropic**: claude-sonnet-4-5 (selected via the `claude-3.5-sonnet` alias)
 * **DeepSeek**: deepseek-chat (deepseek-v3)
+* **Google Gemini**: gemini-2.5-pro, gemini-2.5-flash (via `google-genai`)
+* **Local (OpenAI-compatible)**: any model served at `OLMOE_BASE_URL` (default `http://localhost:8000/v1`), e.g. `allenai/OLMoE-1B-7B-0125-Instruct` selected as `local/allenai/OLMoE-1B-7B-0125-Instruct` — see [Local OLMoE backbone](#local-olmoe-backbone) below
 
-To select a specific llm set the flag `--llm-backend="llm_model"` for example `--llm-backend="gpt-4o"` or `--llm-backend="deepseek-chat"`. Please feel free to add a PR supporting new models according to your need!
+There is **no** `--llm-backend` CLI flag (the CLI only accepts `--yaml-location`). To select a model, set the `llm-backend` (and optionally `lit-review-backend`) key in your YAML config, e.g. `llm-backend: "gpt-4o"`, `llm-backend: "deepseek-chat"`, or `llm-backend: "local/allenai/OLMoE-1B-7B-0125-Instruct"`. Please feel free to add a PR supporting new models according to your need!
+
+#### Local OLMoE backbone
+
+You can run Agent Laboratory against a fully local, OpenAI-compatible OLMoE server instead of a hosted API: serve [`allenai/OLMoE-1B-7B-0125-Instruct`](https://huggingface.co/allenai/OLMoE-1B-7B-0125-Instruct) with [`scripts/serve_olmoe_vllm.sh`](scripts/serve_olmoe_vllm.sh), [`scripts/serve_olmoe_sglang.sh`](scripts/serve_olmoe_sglang.sh), or [`scripts/serve_olmoe_llamacpp.sh`](scripts/serve_olmoe_llamacpp.sh) (vLLM / SGLang / llama.cpp), then point a YAML config at it with `llm-backend: "local/allenai/OLMoE-1B-7B-0125-Instruct"` (env: `OLMOE_BASE_URL`, `OLMOE_MODEL`). See [docs/OLMOE.md](docs/OLMOE.md) for serving/memory details. Note the **4096-token context limit** — prompts must be kept short.
 
 ## 🖥️ Installation
 
 ### Python venv option
 
-* We recommend using python 3.12
+* We recommend Python **3.12–3.13** (`.python-version` pins 3.13; dependencies support both)
 
 1. **Clone the GitHub Repository**: Begin by cloning the repository using the command:
 ```bash
@@ -60,30 +67,34 @@ git clone git@github.com:SamuelSchmidgall/AgentLaboratory.git
 
 2. **Set up and Activate Python Environment**
 ```bash
-python -m venv venv_agent_lab
+python3 -m venv venv_agent_lab
 ```
-- Now activate this environment:
+- Now activate this environment (macOS/Linux; on Windows use `venv_agent_lab\Scripts\activate`):
 ```bash
 source venv_agent_lab/bin/activate
 ```
 
 3. **Install required libraries**
 ```bash
-pip install -r requirements.txt
+python3 -m pip install -r requirements.txt
 ```
+- Alternatively install the project (and its dependencies, as declared in `pyproject.toml`, the source of truth) with `python3 -m pip install .`
 
 4. **Install pdflatex [OPTIONAL]**
 ```bash
-sudo apt install pdflatex
+# Debian/Ubuntu (there is no apt package literally named "pdflatex"):
+sudo apt install texlive-latex-base texlive-latex-recommended texlive-latex-extra texlive-fonts-recommended
+# macOS:
+brew install --cask mactex   # or: brew install --cask basictex
 ```
 - This enables latex source to be compiled by the agents.
-- **[IMPORTANT]** If this step cannot be run due to not having sudo access, pdf compiling can be turned off via running Agent Laboratory via setting the `--compile-latex` flag to false: `--compile-latex "false"`
+- **[IMPORTANT]** If this step cannot be run due to not having sudo access, pdf compiling can be turned off by setting the `compile-latex` YAML key to `False` in your config (e.g. `compile-latex: False`); there is no `--compile-latex` CLI flag.
 
 
 
-5. **Now run Agent Laboratory!**
+5. **Now run Agent Laboratory!** (the only CLI argument is `--yaml-location`; model/backend choices are YAML keys such as `llm-backend`)
 
-`python ai_lab_repo.py --yaml-location "experiment_configs/MATH_agentlab.yaml"`
+`python3 ai_lab_repo.py --yaml-location "experiment_configs/MATH_agentlab.yaml"`
 
 
 ### Co-Pilot mode

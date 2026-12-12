@@ -177,8 +177,8 @@ def get_score(outlined_plan, latex, reward_model_llm, reviewer_type=None, attemp
             return performance, f"The performance of your submission is: {performance}" + scoring, True
         except Exception as e:
             print(e)
-            return None, str(e), False
-    return 0, e
+            continue
+    return 0, str(e), False
 
 
 class ReviewersAgent:
