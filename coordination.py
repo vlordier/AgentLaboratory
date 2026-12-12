@@ -20,10 +20,20 @@ works before/without that module being present)::
 
 If ``identity`` cannot be imported, a local ``canonical_json`` with the
 same shape (sorted keys, compact separators, UTF-8) is used for record
-hashes, and signature checking in :meth:`ClaimLedger.verify_chain` is
-skipped (hash-chain checks still run; this is documented behaviour).
-``claim``/``release`` sign via the duck-typed identity object passed
-in, so they work with any object honouring the contract above.
+hashes, and signature checking in :meth:`ClaimLedger.verify_chain` /
+:meth:`ClaimLedger.active_claims` is skipped (fail-open for signatures
+only: hash and derived-lab binding checks still run; this is
+documented behaviour).  When ``identity`` *is* importable, signature
+verification via lazy ``identity.verify_json`` is always attempted.
+Every verified record must also satisfy the lab binding
+``lab_id == "lab:" + sha256(signer_public_key_der)`` (preferring
+``identity.lab_id_from_public_der`` when available, with an identical
+local fallback).  ``claim``/``release`` sign via the duck-typed
+identity object passed in, so they work with any object honouring the
+contract above.
+
+``claim``/``release`` read-modify-append under an exclusive advisory
+file lock (``<path>.lock`` via ``fcntl.flock`` where available).
 
 Signing payload: the signature covers the record *without* the
 ``signature`` field (i.e. including ``record_hash``), while
@@ -35,9 +45,11 @@ or recompute the hash from the record minus those two fields.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import hmac
 import json
+import math
 import os
 import time
 from pathlib import Path
@@ -349,6 +361,49 @@ def _resolve_signature(identity: object, payload: dict) -> str:
     return str(sig)
 
 
+def _der_bytes(value: object) -> bytes:
+    """Normalise a public-key value (DER bytes or hex str) to bytes."""
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value)
+    if isinstance(value, str):
+        text = value.strip()
+        try:
+            return bytes.fromhex(text)
+        except ValueError:
+            return text.encode("utf-8")
+    raise TypeError("public key must be bytes or a hex str")
+
+
+def _lab_id_from_public_der(pub_der: object) -> str:
+    """``"lab:" + sha256(der)``, lazily via identity with local fallback."""
+    der = _der_bytes(pub_der)
+    try:
+        from identity import lab_id_from_public_der as _identity_fn
+    except Exception:
+        _identity_fn = None
+    if _identity_fn is not None:
+        try:
+            result = _identity_fn(der)
+        except Exception:
+            result = None
+        if isinstance(result, str) and result:
+            return result
+    return "lab:" + hashlib.sha256(der).hexdigest()
+
+
+def _derived_lab_from_identity(identity: object) -> str:
+    """Derived lab id for an identity object (from its public key).
+
+    Falls back to the identity's declared ``lab_id`` only when no
+    usable public key is exposed.
+    """
+    try:
+        der = _der_bytes(identity.public_key_der())  # type: ignore[attr-defined]
+    except Exception:
+        return _resolve_lab_id(identity)
+    return _lab_id_from_public_der(der)
+
+
 class ClaimLedger:
     """Append-only JSONL hash-chained signed claim/release ledger.
 
@@ -372,17 +427,118 @@ class ClaimLedger:
     :meth:`verify_chain`; if unavailable, signature checking is
     skipped and only hashes/links are checked.
 
-    Thread/process safety is best-effort only: records are appended
-    via a single ``open(path, "a+")`` write + flush (and fsync where
-    supported), but there is no inter-process locking, so concurrent
-    writers can race on ``prev_hash``. Treat the file as the source
-    of truth to be reconciled by ``verify_chain``/callers, or guard
-    it externally (e.g. one writer node) — see docs/DISTRIBUTED.md.
+    Thread/process safety: ``claim``/``release`` perform their
+    read-modify-append under an exclusive advisory lock on
+    ``<path>.lock`` (``fcntl.flock`` where available; a no-op
+    ``contextlib.nullcontext`` fallback on non-Unix). Records are
+    appended via a single ``open(path, "a+")`` write + flush (+ fsync
+    where supported). ``active_claims`` replay only honours records
+    that verify (hash + signature when a verifier is available +
+    derived-lab binding); invalid records are skipped, as are
+    releases by a non-owner, and claims that would steal a still-live
+    lease from another lab.
     """
 
     def __init__(self, path, verify_fn=None):
         self.path = Path(path)
         self._verify_fn = verify_fn
+
+    @contextlib.contextmanager
+    def _locked(self):
+        """Exclusive advisory lock on ``<path>.lock`` (fcntl.flock).
+
+        Falls back to a no-op ``contextlib.nullcontext`` when ``fcntl``
+        is unavailable (non-Unix / ImportError).
+        """
+        lock_path = Path(str(self.path) + ".lock")
+        try:
+            import fcntl
+        except Exception:
+            with contextlib.nullcontext():
+                yield
+            return
+        if not hasattr(fcntl, "flock"):
+            with contextlib.nullcontext():
+                yield
+            return
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(lock_path, "a+")
+        try:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            except OSError:
+                pass  # locking best-effort; proceed unlocked
+            try:
+                yield
+            finally:
+                try:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                except Exception:
+                    pass
+        finally:
+            fh.close()
+
+    def _resolved_verify_fn(self):
+        return self._verify_fn or _lazy_verify_json()
+
+    def _record_is_verified(self, rec: dict, verify_fn=None) -> bool:
+        """Hash + derived-lab binding (+ signature when a verifier exists).
+
+        Fail-open for signatures only when *no* verifier is available
+        (neither a ``verify_fn`` override nor lazy
+        ``identity.verify_json``): hash and binding checks still run.
+        """
+        try:
+            if not isinstance(rec, dict):
+                return False
+            if rec.get("schema") != _CLAIM_SCHEMA:
+                return False
+            record_hash = rec.get("record_hash")
+            if not isinstance(record_hash, str) or not record_hash:
+                return False
+            hash_payload = {
+                k: v for k, v in rec.items()
+                if k not in ("signature", "record_hash")
+            }
+            expected = hashlib.sha256(
+                _canonical_json_bytes(hash_payload)
+            ).hexdigest()
+            if not hmac.compare_digest(expected, record_hash):
+                return False
+            signer_hex = rec.get("signer_public_key")
+            if signer_hex is None:
+                return False
+            if isinstance(signer_hex, str):
+                try:
+                    pub_der = bytes.fromhex(signer_hex)
+                except ValueError:
+                    return False
+            elif isinstance(signer_hex, (bytes, bytearray)):
+                pub_der = bytes(signer_hex)
+            else:
+                return False
+            if _lab_id_from_public_der(pub_der) != rec.get("lab_id"):
+                return False
+            fn = verify_fn if verify_fn is not None else self._resolved_verify_fn()
+            # Caller may pass verify_fn=None meaning "resolve"; use a
+            # sentinel via _resolved_verify_fn above. When fn is still
+            # None, signature checking is skipped (documented fail-open).
+            if fn is not None:
+                signature = rec.get("signature")
+                if not isinstance(signature, str) or not signature:
+                    return False
+                signed_payload = {
+                    k: v for k, v in rec.items() if k != "signature"
+                }
+                try:
+                    ok = fn(pub_der, signed_payload, signature)
+                except Exception:
+                    return False
+                if not ok:
+                    return False
+            return True
+        except Exception:
+            return False
 
     # -- low-level file handling -------------------------------------------
 
@@ -424,6 +580,20 @@ class ClaimLedger:
         issued_at: float,
         lease_expires: float | None,
     ) -> dict:
+        """Append under the file lock (see :meth:`_locked`)."""
+        with self._locked():
+            return self._append_record_locked(
+                record_type, task_hash, identity, issued_at, lease_expires
+            )
+
+    def _append_record_locked(
+        self,
+        record_type: str,
+        task_hash: str,
+        identity: object,
+        issued_at: float,
+        lease_expires: float | None,
+    ) -> dict:
         # Validate identity shape before touching the file.
         lab_id = _resolve_lab_id(identity)
         signer_hex = _resolve_public_key_hex(identity)
@@ -431,6 +601,12 @@ class ClaimLedger:
             raise TypeError(
                 "identity must expose lab_id, sign_json(obj) and "
                 "public_key_der() (see identity.py contract)"
+            )
+        derived_lab = _lab_id_from_public_der(_der_bytes(signer_hex))
+        if derived_lab != lab_id:
+            raise ValueError(
+                "identity lab_id does not match derived lab id from "
+                f"public key: lab_id={lab_id!r} derived={derived_lab!r}"
             )
 
         existing, _clean = self._read_raw()
@@ -484,50 +660,120 @@ class ClaimLedger:
         a *different* lab exists. Re-claiming by the owning lab is a
         renewal (a fresh record extending the lease). Expired or
         released claims never block.
+
+        ``lease_s`` (when not ``None``) must be finite with
+        ``0 < lease_s <= 7*86400``; otherwise ``ValueError``.
+        ``lease_s=None`` keeps the legacy never-expiring lease.
+        The read-modify-append runs under the ledger file lock.
         """
+        if lease_s is not None:
+            if isinstance(lease_s, bool):
+                raise ValueError("lease_s must be a finite number")
+            try:
+                lease_val = float(lease_s)  # type: ignore[arg-type]
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError("lease_s must be a finite number") from exc
+            if (
+                not math.isfinite(lease_val)
+                or lease_val <= 0
+                or lease_val > 7 * 86400
+            ):
+                raise ValueError(
+                    "lease_s must be finite and 0 < lease_s <= 604800, "
+                    f"got {lease_s!r}"
+                )
+        else:
+            lease_val = None
         issued_at = float(time.time() if now is None else now)
         lab_id = _resolve_lab_id(identity)
-        active = self.active_claims(now=issued_at)
-        existing = active.get(str(task_hash))
-        if existing is not None and str(existing.get("lab_id")) != lab_id:
-            raise AlreadyClaimedError(
-                f"task {task_hash!r} already claimed by lab "
-                f"{existing.get('lab_id')!r} until "
-                f"{existing.get('lease_expires')!r}"
+        with self._locked():
+            active = self.active_claims(now=issued_at)
+            existing = active.get(str(task_hash))
+            if existing is not None and str(existing.get("lab_id")) != lab_id:
+                raise AlreadyClaimedError(
+                    f"task {task_hash!r} already claimed by lab "
+                    f"{existing.get('lab_id')!r} until "
+                    f"{existing.get('lease_expires')!r}"
+                )
+            lease_expires = (
+                issued_at + lease_val if lease_val is not None else None
             )
-        lease_expires = (
-            issued_at + float(lease_s) if lease_s is not None else None
-        )
-        return self._append_record(
-            "claim", str(task_hash), identity, issued_at, lease_expires
-        )
+            return self._append_record_locked(
+                "claim", str(task_hash), identity, issued_at, lease_expires
+            )
 
     def release(
         self, task_hash: str, identity, now: float | None = None
     ) -> dict:
-        """Append a signed release record for ``task_hash``; return it."""
+        """Append a signed release record for ``task_hash``; return it.
+
+        Only the active claim owner may release: the releaser's lab id
+        derived from its public key must equal the (verified) active
+        claim's ``lab_id``. Otherwise ``PermissionError`` is raised
+        and nothing is appended. The check + append run under the
+        ledger file lock.
+        """
         issued_at = float(time.time() if now is None else now)
-        return self._append_record(
-            "release", str(task_hash), identity, issued_at, None
-        )
+        task_key = str(task_hash)
+        with self._locked():
+            active = self.active_claims(now=issued_at)
+            existing = active.get(task_key)
+            derived_lab = _derived_lab_from_identity(identity)
+            if existing is None or str(existing.get("lab_id")) != derived_lab:
+                raise PermissionError(
+                    f"lab {derived_lab!r} is not the active claim owner "
+                    f"for task {task_hash!r}"
+                )
+            return self._append_record_locked(
+                "release", task_key, identity, issued_at, None
+            )
 
     def active_claims(self, now: float | None = None) -> dict[str, dict]:
         """Map task_hash -> latest claim record not released/expired.
 
-        Records are replayed in file order: a claim sets the entry, a
-        release clears it. A claim whose ``lease_expires`` is not None
-        and is <= ``now`` is expired and excluded.
+        Records are replayed in file order, but only *verified*
+        records count (hash recomputation + derived-lab binding +
+        signature via ``verify_fn``/lazy ``identity.verify_json`` when
+        a verifier is available; signature checking is the only
+        fail-open case when no verifier is importable — see
+        :meth:`_record_is_verified`). Invalid records are skipped
+        silently. A verified claim sets the entry unless another lab
+        still holds a live (unexpired at the claim's ``issued_at``)
+        lease for the task; a verified release clears the entry only
+        when the releaser is the active claim owner. A claim whose
+        ``lease_expires`` is not None and is <= ``now`` is expired and
+        excluded from the result.
         """
         at = float(time.time() if now is None else now)
+        verify_fn = self._resolved_verify_fn()
         active: dict[str, dict] = {}
         for rec in self.read_records():
             task_hash = rec.get("task_hash")
             if not isinstance(task_hash, str) or not task_hash:
                 continue
+            if not self._record_is_verified(rec, verify_fn=verify_fn):
+                continue
             if rec.get("type") == "claim":
+                current = active.get(task_hash)
+                if current is not None and str(current.get("lab_id")) != str(
+                    rec.get("lab_id")
+                ):
+                    cur_exp = _safe_float(current.get("lease_expires"))
+                    issued = _safe_float(rec.get("issued_at"))
+                    # Live lease held by another lab at issuance: the
+                    # later claim cannot steal it in replay.
+                    if cur_exp is None or (
+                        issued is not None and cur_exp > issued
+                    ):
+                        continue
                 active[task_hash] = rec
             elif rec.get("type") == "release":
-                active.pop(task_hash, None)
+                current = active.get(task_hash)
+                if current is not None and str(
+                    current.get("lab_id")
+                ) == str(rec.get("lab_id")):
+                    active.pop(task_hash, None)
+                # Non-owner releases are ignored in replay.
         expired = [
             th
             for th, rec in active.items()
@@ -540,16 +786,19 @@ class ClaimLedger:
         return active
 
     def verify_chain(self) -> bool:
-        """Verify hash chain, prev-links and (when available) signatures.
+        """Verify hash chain, prev-links, lab binding and signatures.
 
         Recomputes every ``record_hash``, checks each ``prev_hash``
-        link and the schema, and — when a verifier is available (the
-        optional ``verify_fn``, else lazily imported
+        link and the schema, checks the derived-lab binding
+        (``lab_id`` must equal the id derived from
+        ``signer_public_key``) for every record, and — when a verifier
+        is available (the optional ``verify_fn``, else lazily imported
         ``identity.verify_json``) — checks each signature. If no
-        verifier is available, signature checks are skipped and only
-        hashes/links are verified. Never raises; any malformation,
-        unreadable file or failed check returns ``False``. An empty /
-        missing ledger verifies as ``True``.
+        verifier is available, signature checks are skipped
+        (fail-open for signatures only) and hashes/links/binding are
+        verified. Never raises; any malformation, unreadable file or
+        failed check returns ``False``. An empty / missing ledger
+        verifies as ``True``.
         """
         try:
             records, clean_parse = self._read_raw()
@@ -575,16 +824,22 @@ class ClaimLedger:
                 ).hexdigest()
                 if not hmac.compare_digest(expected, record_hash):
                     return False
-                if verify_fn is not None:
-                    signer_hex = rec.get("signer_public_key")
-                    signature = rec.get("signature")
-                    if not isinstance(signer_hex, str) or not isinstance(
-                        signature, str
-                    ):
-                        return False
+                # Derived-lab binding (always checked, verifier or not).
+                signer_hex = rec.get("signer_public_key")
+                if isinstance(signer_hex, str):
                     try:
                         pub_der = bytes.fromhex(signer_hex)
                     except ValueError:
+                        return False
+                elif isinstance(signer_hex, (bytes, bytearray)):
+                    pub_der = bytes(signer_hex)
+                else:
+                    return False
+                if _lab_id_from_public_der(pub_der) != rec.get("lab_id"):
+                    return False
+                if verify_fn is not None:
+                    signature = rec.get("signature")
+                    if not isinstance(signature, str):
                         return False
                     signed_payload = {
                         k: v for k, v in rec.items() if k != "signature"

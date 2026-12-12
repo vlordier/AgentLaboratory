@@ -10,6 +10,7 @@ cryptography) are available, skipping cleanly otherwise.
 import hashlib
 import hmac
 import json
+import math
 
 import pytest
 
@@ -28,14 +29,27 @@ _FAKE_LABS_BY_DER: dict[bytes, str] = {}
 
 
 class FakeIdentity:
-    """identity.py contract shape with an HMAC-ish sha256 signature."""
+    """identity.py contract shape with an HMAC-ish sha256 signature.
 
-    def __init__(self, lab_id: str = "lab-a"):
-        self.lab_id = lab_id
+    The constructor argument is only a seed/name differentiating the
+    fake keys; ``lab_id`` is *derived* from the fake DER bytes
+    (``"lab:" + sha256(der).hexdigest()``) so it satisfies the
+    signer<->lab binding, and ``fake_verify`` maps DER -> that derived
+    lab consistently.
+    """
+
+    def __init__(self, seed: str = "lab-a"):
+        self._seed = seed
         self._der = hashlib.sha256(
-            f"fake-der:{lab_id}".encode("utf-8")
+            f"fake-der:{seed}".encode("utf-8")
         ).digest()
-        _FAKE_LABS_BY_DER[self._der] = lab_id
+        _FAKE_LABS_BY_DER[self._der] = "lab:" + hashlib.sha256(
+            self._der
+        ).hexdigest()
+
+    @property
+    def lab_id(self) -> str:
+        return "lab:" + hashlib.sha256(self._der).hexdigest()
 
     def public_key_der(self) -> bytes:
         return self._der
@@ -297,7 +311,7 @@ def test_claim_happy_path_record_shape(tmp_path):
     assert rec["schema"] == "agentlab-claim/1"
     assert rec["type"] == "claim"
     assert rec["task_hash"] == "task-1"
-    assert rec["lab_id"] == "lab-a"
+    assert rec["lab_id"] == alice.lab_id
     assert rec["issued_at"] == 1000.0
     assert rec["lease_expires"] == 1600.0
     assert rec["prev_hash"] == "0" * 64
@@ -339,7 +353,7 @@ def test_expired_claim_can_be_stolen_at_injected_now(tmp_path):
     assert "task-1" in ledger.active_claims(now=1005.0)
     assert ledger.active_claims(now=1011.0) == {}
     rec = ledger.claim("task-1", bob, lease_s=600, now=1011.0)
-    assert rec["lab_id"] == "lab-b"
+    assert rec["lab_id"] == bob.lab_id
     assert ledger.verify_chain() is True
 
 
@@ -353,7 +367,7 @@ def test_release_then_other_lab_can_claim(tmp_path):
     assert ledger.active_claims(now=1100.0) == {}
 
     rec = ledger.claim("task-1", bob, lease_s=600, now=1200.0)
-    assert rec["lab_id"] == "lab-b"
+    assert rec["lab_id"] == bob.lab_id
     assert [r["type"] for r in ledger.read_records()] == [
         "claim",
         "release",
@@ -430,6 +444,60 @@ def test_empty_ledger(tmp_path):
     assert ledger.read_records() == []
     assert ledger.active_claims(now=1000.0) == {}
     assert ledger.verify_chain() is True
+
+
+def test_non_owner_release_raises_permission_error(tmp_path):
+    ledger = make_ledger(tmp_path)
+    alice, bob = FakeIdentity("lab-a"), FakeIdentity("lab-b")
+    ledger.claim("task-1", alice, lease_s=600, now=1000.0)
+    with pytest.raises(PermissionError):
+        ledger.release("task-1", bob, now=1100.0)
+    # Nothing appended; alice's claim is still active.
+    assert len(ledger.read_records()) == 1
+    assert ledger.active_claims(now=1100.0)["task-1"]["lab_id"] == alice.lab_id
+    # Releasing a task with no active claim is likewise refused.
+    with pytest.raises(PermissionError):
+        ledger.release("no-such-task", alice, now=1100.0)
+
+
+@pytest.mark.parametrize(
+    "bad_lease_s",
+    [math.inf, -math.inf, math.nan, 0, 0.0, -1, 7 * 86400 + 1, 10**9],
+)
+def test_claim_rejects_out_of_bounds_lease_s(tmp_path, bad_lease_s):
+    ledger = make_ledger(tmp_path)
+    alice = FakeIdentity("lab-a")
+    with pytest.raises(ValueError):
+        ledger.claim("task-1", alice, lease_s=bad_lease_s, now=1000.0)
+    assert ledger.read_records() == []
+    assert ledger.active_claims(now=1000.0) == {}
+
+
+def test_forged_claim_line_bad_signature_skipped_by_active_claims(tmp_path):
+    ledger = make_ledger(tmp_path)
+    alice = FakeIdentity("lab-a")
+    legit = ledger.claim("task-1", alice, lease_s=600, now=1000.0)
+
+    # Forged line: hash recomputes correctly for task-forged, but the
+    # signature is garbage, so replay must skip it entirely.
+    forged = dict(legit)
+    forged["task_hash"] = "task-forged"
+    forged["prev_hash"] = legit["record_hash"]
+    hash_payload = {
+        k: v for k, v in forged.items() if k not in ("signature", "record_hash")
+    }
+    forged["record_hash"] = hashlib.sha256(
+        coordination.canonical_json(hash_payload)
+    ).hexdigest()
+    sig = forged["signature"]
+    forged["signature"] = ("0" if sig[0] != "0" else "1") + sig[1:]
+    with ledger.path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(forged, sort_keys=True) + "\n")
+
+    active = ledger.active_claims(now=1100.0)
+    assert "task-forged" not in active
+    assert active["task-1"]["lab_id"] == alice.lab_id
+    assert ledger.verify_chain() is False
 
 
 def test_real_identity_when_available(tmp_path, monkeypatch):

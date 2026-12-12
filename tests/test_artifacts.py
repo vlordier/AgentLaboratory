@@ -40,10 +40,22 @@ def _fake_signature(public_der: bytes, obj: dict) -> str:
 
 
 class FakeSigner:
-    lab_id = "lab-fake"
+    """Signer whose ``lab_id`` is derived from its DER bytes.
+
+    ``lab_id == "lab:" + sha256(der).hexdigest()`` -- the same derivation
+    ``identity.lab_id_from_public_der`` / artifacts' local fallback use --
+    so signed puts satisfy the signer<->lab binding.
+    """
+
+    def __init__(self, der: bytes = FAKE_PUBLIC_DER):
+        self._der = bytes(der)
+
+    @property
+    def lab_id(self) -> str:
+        return "lab:" + hashlib.sha256(self._der).hexdigest()
 
     def public_key_der(self) -> bytes:
-        return FAKE_PUBLIC_DER
+        return self._der
 
     def sign_json(self, obj: dict) -> str:
         return _fake_signature(self.public_key_der(), obj)
@@ -63,6 +75,9 @@ def _fake_verify_json(public_der: bytes, obj: dict, signature_hex: str) -> bool:
 def fake_identity(monkeypatch):
     module = types.ModuleType("identity")
     module.verify_json = _fake_verify_json  # type: ignore[attr-defined]
+    module.lab_id_from_public_der = (  # type: ignore[attr-defined]
+        lambda der: "lab:" + hashlib.sha256(bytes(der)).hexdigest()
+    )
     monkeypatch.setitem(sys.modules, "identity", module)
     return module
 
@@ -146,8 +161,10 @@ def test_put_get_roundtrip(tmp_path):
 
     assert store.get_manifest(expected_hash) == manifest
     assert store.read_payload(expected_hash) == payload
-    assert store.verify_manifest(manifest) is True
-    assert store.verify(expected_hash) is True
+    # Unsigned manifests are not authentic: verified == signed by the
+    # key derived from the claimed lab id, so these flip to False.
+    assert store.verify_manifest(manifest) is False
+    assert store.verify(expected_hash) is False
 
 
 def test_put_defaults(tmp_path):
@@ -177,9 +194,12 @@ def test_dedupe_same_payload_same_hash(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_tampered_payload_fails_verification(tmp_path):
+def test_tampered_payload_fails_verification(tmp_path, fake_identity):
     store = ArtifactStore(tmp_path)
-    manifest = store.put(kind="code", payload=b"original", lab_id="lab-1")
+    signer = FakeSigner()
+    manifest = store.put(
+        kind="code", payload=b"original", lab_id=signer.lab_id, signer=signer
+    )
     payload_hash = manifest["payload_hash"]
     assert store.verify(payload_hash) is True
 
@@ -190,9 +210,13 @@ def test_tampered_payload_fails_verification(tmp_path):
     assert store.verify(payload_hash) is False
 
 
-def test_tampered_size_fails_verification(tmp_path):
+def test_tampered_size_fails_verification(tmp_path, fake_identity):
     store = ArtifactStore(tmp_path)
-    manifest = store.put(kind="code", payload=b"data", lab_id="lab-1")
+    signer = FakeSigner()
+    manifest = store.put(
+        kind="code", payload=b"data", lab_id=signer.lab_id, signer=signer
+    )
+    assert store.verify_manifest(manifest) is True
     tampered = dict(manifest, payload_size=999)
     assert store.verify_manifest(tampered) is False
 
@@ -213,7 +237,7 @@ def test_signed_manifest_verifies_with_fake_signer(tmp_path, fake_identity):
     manifest = store.put(
         kind="weights",
         payload=payload,
-        lab_id="lab-fake",
+        lab_id=signer.lab_id,
         metadata={"step": 3},
         signer=signer,
     )
@@ -239,12 +263,64 @@ def test_signed_manifest_verifies_with_fake_signer(tmp_path, fake_identity):
     assert store.verify_manifest(bad_sig) is False
 
 
-def test_unsigned_manifest_verifies_without_identity(tmp_path):
-    # No fake identity installed: unsigned path must not need identity.
+def test_unsigned_manifest_fails_verification(tmp_path):
+    # Unsigned manifests are not authentic: verify must be False, with
+    # or without an identity module installed.
     store = ArtifactStore(tmp_path)
     manifest = store.put(kind="log", payload=b"log line", lab_id="lab-1")
     assert manifest["signature"] is None
-    assert store.verify_manifest(manifest) is True
+    assert store.verify_manifest(manifest) is False
+    assert store.verify(manifest["payload_hash"]) is False
+
+
+def test_put_signer_lab_mismatch_raises(tmp_path, fake_identity):
+    store = ArtifactStore(tmp_path)
+    signer = FakeSigner()
+    with pytest.raises(ValueError, match="does not match signer"):
+        store.put(
+            kind="code",
+            payload=b"payload",
+            lab_id="lab-not-the-signers",
+            signer=signer,
+        )
+    assert store.list_manifests() == []
+
+
+def test_overwrite_manifest_by_other_lab_raises(tmp_path, fake_identity):
+    store = ArtifactStore(tmp_path)
+    signer_a = FakeSigner()
+    signer_b = FakeSigner(der=b"\x30\x03\x02\x01\x07other-der")
+    first = store.put(
+        kind="code", payload=b"same bytes", lab_id=signer_a.lab_id, signer=signer_a
+    )
+    # Another lab/signer cannot overwrite the existing signed manifest.
+    with pytest.raises(ValueError):
+        store.put(
+            kind="code",
+            payload=b"same bytes",
+            lab_id=signer_b.lab_id,
+            signer=signer_b,
+        )
+    # Nor can an unsigned put overwrite it.
+    with pytest.raises(ValueError):
+        store.put(kind="code", payload=b"same bytes", lab_id=signer_a.lab_id)
+    assert store.get_manifest(first["payload_hash"])["lab_id"] == signer_a.lab_id
+    assert store.verify(first["payload_hash"]) is True
+
+
+@pytest.mark.parametrize(
+    "bad_hash",
+    ["xyz", "a" * 63, "a" * 65, "g" * 64, "A" * 64, "", 123, None],
+)
+def test_invalid_payload_hash_rejected(tmp_path, bad_hash):
+    # Not exactly 64 lowercase hex chars: rejected on every read path.
+    store = ArtifactStore(tmp_path)
+    with pytest.raises(FileNotFoundError):
+        store.get_manifest(bad_hash)  # type: ignore[arg-type]
+    with pytest.raises(FileNotFoundError):
+        store.read_payload(bad_hash)  # type: ignore[arg-type]
+    assert store.verify(bad_hash) is False  # type: ignore[arg-type]
+    assert store.verify_manifest({"payload_hash": bad_hash}) is False
 
 
 # ---------------------------------------------------------------------------

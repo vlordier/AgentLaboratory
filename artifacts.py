@@ -19,12 +19,22 @@ Signing/verifying is duck-typed against the ``identity`` contract
 imported lazily inside :func:`ArtifactStore.verify_manifest`, so this
 module imports and works for unsigned artifacts even when ``identity``
 (or its crypto backend) is unavailable at import time.
+
+Authenticity binding: a signed manifest is only valid when the lab id
+derived from ``signer_public_key`` (``"lab:" + sha256(der)``, via
+``identity.lab_id_from_public_der`` when available) equals the
+manifest ``lab_id``; ``put`` enforces the same binding for its signer,
+manifests are immutable across labs/signers, hashes must be exactly
+64 lowercase hex chars, and resolved store paths must stay inside the
+store root (payload symlinks are rejected on read).
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import os
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -79,14 +89,47 @@ def _load_verify_json():
     return verify_json
 
 
+def _der_bytes(value) -> bytes:
+    """Normalise a public-key value (DER bytes or hex str) to bytes."""
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value)
+    if isinstance(value, str):
+        text = value.strip()
+        try:
+            return bytes.fromhex(text)
+        except ValueError:
+            return text.encode("utf-8")
+    raise TypeError("public key must be bytes or a hex str")
+
+
+def _lab_id_from_public_der(pub_der) -> str:
+    """``"lab:" + sha256(pub_der).hexdigest()``, lazily via identity.
+
+    Prefers ``identity.lab_id_from_public_der`` when importable and
+    falls back to the identical local definition, so this module keeps
+    working before/without that helper landing in ``identity``.
+    """
+    der = _der_bytes(pub_der)
+    try:
+        from identity import lab_id_from_public_der as _identity_fn
+    except Exception:
+        _identity_fn = None
+    if _identity_fn is not None:
+        try:
+            result = _identity_fn(der)
+        except Exception:
+            result = None
+        if isinstance(result, str) and result:
+            return result
+    return "lab:" + hashlib.sha256(der).hexdigest()
+
+
 def _valid_hash(payload_hash) -> bool:
+    """Exactly 64 lowercase hex chars (a sha256 hex digest)."""
     return (
         isinstance(payload_hash, str)
-        and bool(payload_hash)
-        and "/" not in payload_hash
-        and "\\" not in payload_hash
-        and payload_hash not in (".", "..")
-        and ".." not in payload_hash.split("/")
+        and len(payload_hash) == 64
+        and all(ch in "0123456789abcdef" for ch in payload_hash)
     )
 
 
@@ -106,6 +149,18 @@ class ArtifactStore:
     def _manifest_path(self, payload_hash: str) -> Path:
         return self.manifests_dir / f"{payload_hash}.json"
 
+    def _ensure_inside_root(self, path: Path) -> Path:
+        """Return ``path.resolve()`` or raise ``ValueError`` if it escapes.
+
+        Resolved payload/manifest paths must stay inside the store root
+        before any read or write (symlinked directories must not let a
+        path point outside the store).
+        """
+        resolved = path.resolve()
+        if not resolved.is_relative_to(self.root.resolve()):
+            raise ValueError(f"path escapes artifact store: {path}")
+        return resolved
+
     # -- writing -------------------------------------------------------
 
     def put(
@@ -121,15 +176,92 @@ class ArtifactStore:
         """Store ``payload`` and its manifest; return the manifest dict.
 
         Dedupe: the payload is addressed by its content hash, so putting
-        the same bytes again overwrites the identical payload file (and
-        that hash's manifest file).
+        the same bytes again by the same lab overwrites the identical
+        payload file (and that hash's manifest file).
+
+        Raises ``ValueError`` if a signer is given whose derived lab id
+        (``lab_id_from_public_der(signer.public_key_der())``) does not
+        equal ``lab_id``, or if a manifest already exists for this hash
+        under a different lab / different signer (manifests are
+        immutable across labs and signers).
         """
         payload_bytes = bytes(payload)
         payload_hash = content_hash(payload_bytes)
 
+        signer_der: bytes | None = None
+        if signer is not None:
+            signer_der = _der_bytes(signer.public_key_der())
+            derived_lab = _lab_id_from_public_der(signer_der)
+            if lab_id != derived_lab:
+                raise ValueError(
+                    "lab_id does not match signer public key: "
+                    f"lab_id={lab_id!r} derived={derived_lab!r}"
+                )
+
         payload_path = self._payload_path(payload_hash)
+        manifest_path = self._manifest_path(payload_hash)
+        self._ensure_inside_root(payload_path)
+        self._ensure_inside_root(manifest_path)
+
+        # Manifest immutability: never let another lab (or an unsigned /
+        # differently-signed put) overwrite an existing manifest.
+        if manifest_path.is_symlink() or manifest_path.is_file():
+            try:
+                existing = json.loads(
+                    manifest_path.read_text(encoding="utf-8")
+                )
+            except Exception as exc:
+                raise ValueError(
+                    "manifest exists for payload but is unreadable"
+                ) from exc
+            if not isinstance(existing, dict):
+                raise ValueError(
+                    "manifest exists for payload but is unreadable"
+                )
+            if existing.get("lab_id") != lab_id:
+                raise ValueError(
+                    "manifest exists for payload under different lab"
+                )
+            if existing.get("signature"):
+                existing_pub = existing.get("signer_public_key")
+                existing_pub_hex = (
+                    str(existing_pub).strip().lower()
+                    if isinstance(existing_pub, str)
+                    else (
+                        bytes(existing_pub).hex()
+                        if isinstance(existing_pub, (bytes, bytearray))
+                        else None
+                    )
+                )
+                if signer_der is None or existing_pub_hex != signer_der.hex():
+                    raise ValueError(
+                        "manifest exists for payload under different signer"
+                    )
+
+        # Atomic payload write: temp file in the same dir + os.replace.
         payload_path.parent.mkdir(parents=True, exist_ok=True)
-        payload_path.write_bytes(payload_bytes)
+        self._ensure_inside_root(payload_path)
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(payload_path.parent),
+            prefix=payload_path.name + ".",
+            suffix=".tmp",
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(payload_bytes)
+                fh.flush()
+                try:
+                    os.fsync(fh.fileno())
+                except OSError:
+                    pass
+            os.replace(tmp_path, payload_path)
+        except BaseException:
+            try:
+                tmp_path.unlink(missing_ok=True)  # type: ignore[call-arg]
+            except Exception:
+                pass
+            raise
 
         manifest: dict = {
             "schema": _ARTIFACT_SCHEMA,
@@ -146,7 +278,8 @@ class ArtifactStore:
         }
 
         if signer is not None:
-            manifest["signer_public_key"] = signer.public_key_der().hex()
+            assert signer_der is not None
+            manifest["signer_public_key"] = signer_der.hex()
             # Signed object: manifest WITHOUT "signature"
             # (signer_public_key included).
             signed_obj = {
@@ -155,7 +288,7 @@ class ArtifactStore:
             manifest["signature"] = signer.sign_json(signed_obj)
 
         self.manifests_dir.mkdir(parents=True, exist_ok=True)
-        manifest_path = self._manifest_path(payload_hash)
+        self._ensure_inside_root(manifest_path)
         manifest_path.write_text(
             json.dumps(
                 manifest, indent=2, sort_keys=True, ensure_ascii=False
@@ -177,6 +310,7 @@ class ArtifactStore:
                 f"manifest not found for payload_hash {payload_hash!r}"
             )
         path = self._manifest_path(payload_hash)
+        self._ensure_inside_root(path)
         if not path.is_file():
             raise FileNotFoundError(
                 f"manifest not found for payload_hash {payload_hash!r}: {path}"
@@ -188,12 +322,17 @@ class ArtifactStore:
 
         Raises:
             FileNotFoundError: if no payload exists for the hash.
+            ValueError: if the resolved path escapes the store root or
+                the payload file itself is a symlink.
         """
         if not _valid_hash(payload_hash):
             raise FileNotFoundError(
                 f"payload not found for payload_hash {payload_hash!r}"
             )
         path = self._payload_path(payload_hash)
+        self._ensure_inside_root(path)
+        if path.is_symlink():
+            raise ValueError(f"payload path is a symlink: {path}")
         if not path.is_file():
             raise FileNotFoundError(
                 f"payload not found for payload_hash {payload_hash!r}: {path}"
@@ -207,6 +346,7 @@ class ArtifactStore:
         manifests: list[dict] = []
         for path in sorted(self.manifests_dir.glob("*.json")):
             try:
+                self._ensure_inside_root(path)
                 manifest = json.loads(path.read_text(encoding="utf-8"))
             except Exception:
                 continue
@@ -217,8 +357,11 @@ class ArtifactStore:
     # -- verification --------------------------------------------------
 
     def verify_manifest(self, manifest: dict) -> bool:
-        """True iff payload hash/size match the store and signature verifies.
+        """True iff payload hash/size match, the signature verifies, and
+        the signer's derived lab id equals the manifest ``lab_id``.
 
+        "Verified" means *authentic*: an unsigned manifest (no
+        ``signature`` / ``signer_public_key``) returns ``False``.
         Never raises: any mismatch, missing payload/manifest field, or
         unavailable/broken verifier returns ``False``.
         """
@@ -240,22 +383,24 @@ class ArtifactStore:
 
             signature = manifest.get("signature")
             signer_public_key = manifest.get("signer_public_key")
-            if signature is not None or signer_public_key is not None:
-                if not signature or not signer_public_key:
-                    return False
-                verify_json = _load_verify_json()
-                if verify_json is None:
-                    return False
-                signed_obj = {
-                    k: v for k, v in manifest.items() if k != "signature"
-                }
-                result = verify_json(
-                    bytes.fromhex(signer_public_key),
-                    signed_obj,
-                    signature,
-                )
-                return bool(result)
-            return True
+            # Unsigned manifests are not authentic: verified == signed
+            # by the key derived from the claimed lab id.
+            if not signature or not signer_public_key:
+                return False
+            verify_json = _load_verify_json()
+            if verify_json is None:
+                return False
+            try:
+                pub_der = _der_bytes(signer_public_key)
+            except Exception:
+                return False
+            if _lab_id_from_public_der(pub_der) != manifest.get("lab_id"):
+                return False
+            signed_obj = {
+                k: v for k, v in manifest.items() if k != "signature"
+            }
+            result = verify_json(pub_der, signed_obj, signature)
+            return bool(result)
         except Exception:
             return False
 
