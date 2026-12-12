@@ -121,6 +121,104 @@ def test_init_and_status_passphrase_env(tmp_path, capsys, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
+# Exact key loading + passphrase honesty
+# ---------------------------------------------------------------------------
+
+def _only_key_file(keys_dir):
+    keys = sorted(keys_dir.glob("*.key.pem"))
+    assert len(keys) == 1, keys
+    return keys[0]
+
+
+def test_ambiguous_keys_dir_refused(tmp_path, capsys):
+    pytest.importorskip("cryptography")
+    pytest.importorskip("identity")
+
+    keys_dir, _lab_id, _ = _init_lab(tmp_path, capsys)
+    key_file = _only_key_file(keys_dir)
+    # A second *.key.pem directly inside the same directory makes --keys
+    # <dir> ambiguous: the CLI must refuse rather than guess.
+    (keys_dir / "other.key.pem").write_bytes(key_file.read_bytes())
+
+    rc = node.main(["status", "--keys", str(keys_dir)])
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert "ambiguous" in captured.err
+    assert "other.key.pem" in captured.err
+    assert str(key_file.name) in captured.err
+
+
+def test_empty_keys_dir_refused(tmp_path, capsys):
+    pytest.importorskip("cryptography")
+    pytest.importorskip("identity")
+
+    empty = tmp_path / "empty-keys"
+    empty.mkdir()
+    rc = node.main(["status", "--keys", str(empty)])
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert captured.err.strip()
+
+
+def test_explicit_key_file_ignores_sibling_junk(tmp_path, capsys):
+    pytest.importorskip("cryptography")
+    pytest.importorskip("identity")
+
+    keys_dir, lab_id, _ = _init_lab(tmp_path, capsys)
+    key_file = _only_key_file(keys_dir)
+    # Junk siblings (even another *.key.pem) must be ignored when an
+    # explicit file path is given: load only that file, never fall back.
+    (keys_dir / "junk.key.pem").write_bytes(b"not a real key")
+    (keys_dir / "junk.txt").write_text("junk", encoding="utf-8")
+
+    rc = node.main(["status", "--keys", str(key_file)])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert _line_value(out, "lab_id") == lab_id
+
+
+def test_missing_passphrase_env_init_returns_2(tmp_path, capsys, monkeypatch):
+    pytest.importorskip("cryptography")
+    pytest.importorskip("identity")
+
+    var = "AGENTLAB_TEST_MISSING_PASSPHRASE"
+    monkeypatch.delenv(var, raising=False)
+    keys_dir = tmp_path / "keys"
+    rc = node.main(
+        [
+            "init",
+            "--name",
+            "Test Lab",
+            "--keys-dir",
+            str(keys_dir),
+            "--passphrase-env",
+            var,
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert var in captured.err
+    assert "unset/empty" in captured.err
+    # Nothing should have been saved.
+    assert not list(keys_dir.glob("*.key.pem")) if keys_dir.exists() else True
+
+
+def test_init_without_passphrase_flag_still_works_dev(tmp_path, capsys):
+    pytest.importorskip("cryptography")
+    pytest.importorskip("identity")
+
+    keys_dir = tmp_path / "keys"
+    rc = node.main(["init", "--name", "Test Lab", "--keys-dir", str(keys_dir)])
+    captured = capsys.readouterr()
+    # Dev convenience: still succeeds (exit 0) but warns loudly on stderr.
+    assert rc == 0
+    assert "WARNING" in captured.err
+    assert "UNENCRYPTED" in captured.err
+    assert _line_value(captured.out, "lab_id")
+    assert _only_key_file(keys_dir).is_file()
+
+
+# ---------------------------------------------------------------------------
 # passport: publishes a signed hardware-passport artifact (needs artifacts.py)
 # ---------------------------------------------------------------------------
 

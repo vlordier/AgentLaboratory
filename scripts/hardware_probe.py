@@ -11,6 +11,11 @@ anywhere (`uv run python3 scripts/hardware_probe.py`).
 Memory-bandwidth figures for recognised chips are public-spec values
 (marked "spec") — treat them as claims to be replaced by signed
 benchmarks (see docs/HARDWARE.md). Everything else is probed live.
+
+External probe commands (``sysctl``, ``nvidia-smi``, ``rocm-smi``) are
+resolved via ``PATH`` and their output is trusted as-is on that basis;
+numbers parsed from them are guarded (see ``_int_or_none``) so malformed
+or non-numeric output degrades to ``None`` instead of crashing.
 """
 
 from __future__ import annotations
@@ -83,9 +88,22 @@ def gib(n_bytes: int) -> float:
     return round(n_bytes / (1024**3), 2)
 
 
+def _int_or_none(value: object) -> int | None:
+    """Parse ``value`` as int, returning None on any non-numeric input.
+
+    Guards ``sysctl`` (and similar PATH-resolved probe) output, which may
+    be empty, missing, or non-numeric on unexpected hardware/OS versions;
+    probe_apple must never crash on such output.
+    """
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError, AttributeError):
+        return None
+
+
 def probe_apple() -> dict:
     brand = _run(["sysctl", "-n", "machdep.cpu.brand_string"])
-    mem_bytes = int(_run(["sysctl", "-n", "hw.memsize"]) or 0)
+    mem_bytes = _int_or_none(_run(["sysctl", "-n", "hw.memsize"]))
     perf_cores = _run(["sysctl", "-n", "hw.perflevel0.physicalcpu"])
     eff_cores = _run(["sysctl", "-n", "hw.perflevel1.physicalcpu"])
     bw, vendor = bandwidth_for(brand)
@@ -98,8 +116,8 @@ def probe_apple() -> dict:
         "memory_kind": "unified (shared CPU/GPU/ANE pool)",
         "bandwidth_gbps_spec": bw,
         "bandwidth_source": "public spec, unverified" if bw else None,
-        "cpu_performance_cores": int(perf_cores) if perf_cores.isdigit() else None,
-        "cpu_efficiency_cores": int(eff_cores) if eff_cores.isdigit() else None,
+        "cpu_performance_cores": _int_or_none(perf_cores),
+        "cpu_efficiency_cores": _int_or_none(eff_cores),
         "gpu": "integrated Apple GPU (Metal / MLX)",
         "interconnect": "on-package (unified memory)",
     }

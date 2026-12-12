@@ -60,12 +60,17 @@ class NodeError(Exception):
 def _passphrase_from_env(args: argparse.Namespace) -> str | None:
     """Passphrase from ``--passphrase-env VAR`` (env lookup), else None.
 
-    A named-but-unset variable yields None (same as no flag); never prompts.
+    If the flag is given but the named env var is missing or empty, raise
+    :class:`NodeError` (exit 2) rather than silently proceeding unencrypted
+    or unlocked — the operator explicitly asked for a passphrase. Never prompts.
     """
     var = getattr(args, "passphrase_env", None)
     if not var:
         return None
-    return os.environ.get(var)
+    value = os.environ.get(var)
+    if not value:
+        raise NodeError(f"passphrase env var {var} unset/empty")
+    return value
 
 
 def _as_node_error(exc: BaseException, prefix: str) -> NodeError:
@@ -172,8 +177,9 @@ def _public_key_der(identity_obj: Any) -> bytes | None:
 
 
 # --------------------------------------------------------------------------
-# Identity load/save against the identity.py contract, accepting either a
-# key file or a keys directory for --keys (the contract is load_identity(path)).
+# Identity load/save against the identity.py contract, accepting either an
+# exact key file or a keys directory holding exactly one *.key.pem for --keys
+# (the contract is load_identity(path)); no searching or fallback.
 # --------------------------------------------------------------------------
 
 def _try_load_identity(identity_mod: Any, candidate: Path, passphrase: str | None) -> Any:
@@ -187,56 +193,49 @@ def _try_load_identity(identity_mod: Any, candidate: Path, passphrase: str | Non
         return loader(candidate, passphrase)
 
 
-def _candidate_key_paths(path: Path) -> list[Path]:
-    candidates: list[Path] = [path]
-    if path.is_dir():
-        files = [p for p in path.rglob("*") if p.is_file()]
-
-        def rank(p: Path) -> tuple[int, str]:
-            name = p.name.lower()
-            if "priv" in name or "secret" in name:
-                return (0, str(p))
-            if p.suffix.lower() in {".key", ".pem"} and "pub" not in name:
-                return (1, str(p))
-            if "pub" not in name:
-                return (2, str(p))
-            return (3, str(p))
-
-        candidates.extend(sorted(files, key=rank))
-    elif path.is_file():
-        # Fallback: some loaders expect the containing directory.
-        candidates.append(path.parent)
-    seen: set[str] = set()
-    unique: list[Path] = []
-    for cand in candidates:
-        key = str(cand)
-        if key not in seen:
-            seen.add(key)
-            unique.append(cand)
-    return unique
-
-
 def _load_identity(identity_mod: Any, keys_path: str | Path, passphrase: str | None) -> Any:
+    """Load exactly the specified key — no searching, no fallback.
+
+    - ``keys_path`` is a file: load only that file, never siblings/parent.
+    - ``keys_path`` is a directory: require EXACTLY ONE ``*.key.pem`` file
+      directly inside (non-recursive). Zero -> error; more than one ->
+      ambiguous, refuse (listing them) rather than guessing which key the
+      operator meant.
+    """
     path = Path(keys_path)
     if not path.exists():
         raise NodeError(
             f"keys file not found: {path} "
             f"(create one with `agentlab node init --name NAME --keys-dir DIR`)"
         )
-    errors: list[str] = []
-    for candidate in _candidate_key_paths(path):
-        try:
-            return _try_load_identity(identity_mod, candidate, passphrase)
-        except NodeError:
-            raise
-        except Exception as exc:
-            if isinstance(exc, ModuleNotFoundError) and (
-                exc.name == "cryptography" or (exc.name or "").startswith("cryptography.")
-            ):
-                raise NodeError(_CRYPTOGRAPHY_HINT) from exc
-            errors.append(f"{candidate}: {exc}")
-    detail = "; ".join(errors[:4]) if errors else "unknown error"
-    raise NodeError(f"could not load identity from {path}: {detail}")
+    if path.is_dir():
+        key_files = sorted(p for p in path.glob("*.key.pem") if p.is_file())
+        if not key_files:
+            raise NodeError(
+                f"no *.key.pem file found directly inside keys directory: {path} "
+                f"(create one with `agentlab node init --name NAME --keys-dir DIR`)"
+            )
+        if len(key_files) > 1:
+            listing = ", ".join(str(p) for p in key_files)
+            raise NodeError(
+                f"ambiguous keys directory {path}: multiple *.key.pem files "
+                f"({listing}); refusing to guess — pass an explicit key file via --keys"
+            )
+        candidate = key_files[0]
+    elif path.is_file():
+        candidate = path
+    else:
+        raise NodeError(f"keys path is neither a file nor a directory: {path}")
+    try:
+        return _try_load_identity(identity_mod, candidate, passphrase)
+    except NodeError:
+        raise
+    except Exception as exc:
+        if isinstance(exc, ModuleNotFoundError) and (
+            exc.name == "cryptography" or (exc.name or "").startswith("cryptography.")
+        ):
+            raise NodeError(_CRYPTOGRAPHY_HINT) from exc
+        raise NodeError(f"could not load identity from {candidate}: {exc}") from exc
 
 
 def _save_identity(
@@ -351,6 +350,14 @@ def _cmd_init(args: argparse.Namespace) -> int:
         raise NodeError("identity module does not provide generate_identity()")
     keys_dir = Path(args.keys_dir)
     passphrase = _passphrase_from_env(args)
+    if not getattr(args, "passphrase_env", None):
+        print(
+            "WARNING: no --passphrase-env given; the private key will be "
+            "stored UNENCRYPTED on disk. Anyone who can read the key file "
+            "can impersonate this lab. Pass --passphrase-env VAR (naming an "
+            "env var holding a passphrase) to encrypt it.",
+            file=sys.stderr,
+        )
     try:
         identity_obj = generate(args.name)
     except Exception as exc:
@@ -427,8 +434,10 @@ def _cmd_passport(args: argparse.Namespace) -> int:
         raise NodeError("ArtifactStore does not provide put()")
 
     metadata = {"passport_slug": slug}
-    attempts = [
-        dict(
+    # Single signed attempt only: never fall back to an unsigned put.
+    # Any exception propagates as NodeError (stderr + exit 2 in main()).
+    try:
+        manifest = put(
             kind="hardware-passport",
             payload=payload,
             lab_id=lab_id,
@@ -436,45 +445,9 @@ def _cmd_passport(args: argparse.Namespace) -> int:
             licence=args.licence,
             metadata=metadata,
             signer=identity_obj,
-        ),
-        dict(
-            kind="hardware-passport",
-            payload=payload,
-            lab_id=lab_id,
-            licence=args.licence,
-            metadata=metadata,
-            signer=identity_obj,
-        ),
-        dict(
-            kind="hardware-passport",
-            payload=payload,
-            lab_id=lab_id,
-            licence=args.licence,
-            metadata=metadata,
-            identity=identity_obj,
-        ),
-        dict(
-            kind="hardware-passport",
-            payload=payload,
-            lab_id=lab_id,
-            licence=args.licence,
-            metadata=metadata,
-        ),
-    ]
-    manifest: Any = None
-    last_type_error: Exception | None = None
-    for kwargs in attempts:
-        try:
-            manifest = put(**kwargs)
-            last_type_error = None
-            break
-        except TypeError as exc:
-            last_type_error = exc
-            continue
-        except Exception as exc:
-            raise _as_node_error(exc, "could not publish hardware passport") from exc
-    if last_type_error is not None:
-        raise NodeError(f"could not publish hardware passport: {last_type_error}")
+        )
+    except Exception as exc:
+        raise _as_node_error(exc, "could not publish hardware passport") from exc
 
     payload_hash = (
         _manifest_get(manifest, "payload_hash")
