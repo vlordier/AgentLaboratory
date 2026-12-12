@@ -1,0 +1,338 @@
+"""Content-addressed, signed artifacts for AgentLab (``agentlab-artifact/1``).
+
+Layout under the store root::
+
+    <root>/objects/<hash[:2]>/<hash>     # payloads, sha256 of the bytes
+    <root>/manifests/<hash>.json         # one manifest per payload hash
+
+A manifest is a small JSON dict describing a payload.  When a signer is
+given to :meth:`ArtifactStore.put`, the manifest is signed over the
+manifest *without* the ``"signature"`` key (``"signer_public_key"`` is
+included in the signed object)::
+
+    signature = signer.sign_json({k: v for k, v in manifest.items()
+                                   if k != "signature"})
+
+Signing/verifying is duck-typed against the ``identity`` contract
+(``LabIdentity.sign_json`` / ``public_key_der`` and
+``verify_json(public_der, obj, signature_hex)``).  ``identity`` is
+imported lazily inside :func:`ArtifactStore.verify_manifest`, so this
+module imports and works for unsigned artifacts even when ``identity``
+(or its crypto backend) is unavailable at import time.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+
+__all__ = [
+    "canonical_json",
+    "content_hash",
+    "ArtifactStore",
+    "make_task_envelope",
+    "make_experiment_run",
+    "now_iso",
+]
+
+_ARTIFACT_SCHEMA = "agentlab-artifact/1"
+_TASK_SCHEMA = "agentlab-task/1"
+_RUN_SCHEMA = "agentlab-run/1"
+
+
+def canonical_json(obj) -> bytes:
+    """Canonical JSON encoding: sorted keys, compact separators, UTF-8.
+
+    Identical definition to ``identity.canonical_json`` so that bytes
+    signed via ``sign_json`` match bytes checked via ``verify_json``.
+    """
+    return json.dumps(
+        obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+
+
+def content_hash(data: bytes) -> str:
+    """SHA-256 hex digest of ``data``."""
+    return hashlib.sha256(data).hexdigest()
+
+
+def now_iso() -> str:
+    """Current UTC time as ISO-8601 with a ``Z`` suffix."""
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _load_verify_json():
+    """Return ``identity.verify_json`` or ``None`` if unavailable.
+
+    Imported lazily (and never cached at module import time) so this
+    module works when ``identity`` signing is unavailable, and so tests
+    / callers can supply an ``identity`` module via ``sys.modules``.
+    """
+    try:
+        from identity import verify_json
+    except Exception:
+        return None
+    return verify_json
+
+
+def _valid_hash(payload_hash) -> bool:
+    return (
+        isinstance(payload_hash, str)
+        and bool(payload_hash)
+        and "/" not in payload_hash
+        and "\\" not in payload_hash
+        and payload_hash not in (".", "..")
+        and ".." not in payload_hash.split("/")
+    )
+
+
+class ArtifactStore:
+    """Filesystem content-addressed store for payloads + manifests."""
+
+    def __init__(self, root: str | Path):
+        self.root = Path(root)
+        self.objects_dir = self.root / "objects"
+        self.manifests_dir = self.root / "manifests"
+
+    # -- paths ---------------------------------------------------------
+
+    def _payload_path(self, payload_hash: str) -> Path:
+        return self.objects_dir / payload_hash[:2] / payload_hash
+
+    def _manifest_path(self, payload_hash: str) -> Path:
+        return self.manifests_dir / f"{payload_hash}.json"
+
+    # -- writing -------------------------------------------------------
+
+    def put(
+        self,
+        kind: str,
+        payload: bytes,
+        lab_id: str,
+        parents: list[str] | None = None,
+        licence: str = "MIT",
+        metadata: dict | None = None,
+        signer=None,
+    ) -> dict:
+        """Store ``payload`` and its manifest; return the manifest dict.
+
+        Dedupe: the payload is addressed by its content hash, so putting
+        the same bytes again overwrites the identical payload file (and
+        that hash's manifest file).
+        """
+        payload_bytes = bytes(payload)
+        payload_hash = content_hash(payload_bytes)
+
+        payload_path = self._payload_path(payload_hash)
+        payload_path.parent.mkdir(parents=True, exist_ok=True)
+        payload_path.write_bytes(payload_bytes)
+
+        manifest: dict = {
+            "schema": _ARTIFACT_SCHEMA,
+            "kind": kind,
+            "lab_id": lab_id,
+            "created_at": now_iso(),
+            "payload_hash": payload_hash,
+            "payload_size": len(payload_bytes),
+            "parents": list(parents) if parents is not None else [],
+            "licence": licence,
+            "metadata": dict(metadata) if metadata is not None else {},
+            "signature": None,
+            "signer_public_key": None,
+        }
+
+        if signer is not None:
+            manifest["signer_public_key"] = signer.public_key_der().hex()
+            # Signed object: manifest WITHOUT "signature"
+            # (signer_public_key included).
+            signed_obj = {
+                k: v for k, v in manifest.items() if k != "signature"
+            }
+            manifest["signature"] = signer.sign_json(signed_obj)
+
+        self.manifests_dir.mkdir(parents=True, exist_ok=True)
+        manifest_path = self._manifest_path(payload_hash)
+        manifest_path.write_text(
+            json.dumps(
+                manifest, indent=2, sort_keys=True, ensure_ascii=False
+            ),
+            encoding="utf-8",
+        )
+        return manifest
+
+    # -- reading -------------------------------------------------------
+
+    def get_manifest(self, payload_hash: str) -> dict:
+        """Load the manifest for ``payload_hash``.
+
+        Raises:
+            FileNotFoundError: if no manifest exists for the hash.
+        """
+        if not _valid_hash(payload_hash):
+            raise FileNotFoundError(
+                f"manifest not found for payload_hash {payload_hash!r}"
+            )
+        path = self._manifest_path(payload_hash)
+        if not path.is_file():
+            raise FileNotFoundError(
+                f"manifest not found for payload_hash {payload_hash!r}: {path}"
+            )
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def read_payload(self, payload_hash: str) -> bytes:
+        """Return the payload bytes for ``payload_hash``.
+
+        Raises:
+            FileNotFoundError: if no payload exists for the hash.
+        """
+        if not _valid_hash(payload_hash):
+            raise FileNotFoundError(
+                f"payload not found for payload_hash {payload_hash!r}"
+            )
+        path = self._payload_path(payload_hash)
+        if not path.is_file():
+            raise FileNotFoundError(
+                f"payload not found for payload_hash {payload_hash!r}: {path}"
+            )
+        return path.read_bytes()
+
+    def list_manifests(self) -> list[dict]:
+        """All manifests in the store, sorted by payload hash."""
+        if not self.manifests_dir.is_dir():
+            return []
+        manifests: list[dict] = []
+        for path in sorted(self.manifests_dir.glob("*.json")):
+            try:
+                manifest = json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if isinstance(manifest, dict):
+                manifests.append(manifest)
+        return manifests
+
+    # -- verification --------------------------------------------------
+
+    def verify_manifest(self, manifest: dict) -> bool:
+        """True iff payload hash/size match the store and signature verifies.
+
+        Never raises: any mismatch, missing payload/manifest field, or
+        unavailable/broken verifier returns ``False``.
+        """
+        try:
+            if not isinstance(manifest, dict):
+                return False
+            payload_hash = manifest.get("payload_hash")
+            if not _valid_hash(payload_hash):
+                return False
+
+            try:
+                data = self.read_payload(payload_hash)
+            except Exception:
+                return False
+            if content_hash(data) != payload_hash:
+                return False
+            if manifest.get("payload_size") != len(data):
+                return False
+
+            signature = manifest.get("signature")
+            signer_public_key = manifest.get("signer_public_key")
+            if signature is not None or signer_public_key is not None:
+                if not signature or not signer_public_key:
+                    return False
+                verify_json = _load_verify_json()
+                if verify_json is None:
+                    return False
+                signed_obj = {
+                    k: v for k, v in manifest.items() if k != "signature"
+                }
+                result = verify_json(
+                    bytes.fromhex(signer_public_key),
+                    signed_obj,
+                    signature,
+                )
+                return bool(result)
+            return True
+        except Exception:
+            return False
+
+    def verify(self, payload_hash: str) -> bool:
+        """Convenience: load the manifest for ``payload_hash`` and verify it."""
+        try:
+            manifest = self.get_manifest(payload_hash)
+        except Exception:
+            return False
+        return self.verify_manifest(manifest)
+
+
+def make_task_envelope(
+    *,
+    task_kind: str,
+    description: str = "",
+    metric_name: str,
+    metric_direction: str = "maximize",
+    time_budget_s: int = 300,
+    weights_gb: dict | None = None,
+    kv_gb_per_seq: float = 0.5,
+    context_tokens: int = 4096,
+    min_memory_gb: float | None = None,
+    min_bandwidth_gbps: float | None = None,
+    runtime_needs: list[str] | None = None,
+    extra: dict | None = None,
+) -> dict:
+    """Build an ``agentlab-task/1`` task envelope dict."""
+    if metric_direction not in ("maximize", "minimize"):
+        raise ValueError(
+            "metric_direction must be 'maximize' or 'minimize', "
+            f"got {metric_direction!r}"
+        )
+    return {
+        "schema": _TASK_SCHEMA,
+        "task_kind": task_kind,
+        "description": description,
+        "metric": {"name": metric_name, "direction": metric_direction},
+        "time_budget_s": time_budget_s,
+        "weights_gb": dict(weights_gb) if weights_gb else {},
+        "kv_gb_per_seq": kv_gb_per_seq,
+        "context_tokens": context_tokens,
+        "min_memory_gb": min_memory_gb,
+        "min_bandwidth_gbps": min_bandwidth_gbps,
+        "runtime_needs": list(runtime_needs) if runtime_needs else [],
+        "extra": dict(extra) if extra else {},
+    }
+
+
+_RUN_STATUSES = ("completed", "crash", "timeout", "discard")
+
+
+def make_experiment_run(
+    *,
+    task_hash: str,
+    lab_id: str,
+    metric_name: str,
+    metric_value: float | None,
+    status: str,
+    passport_slug: str | None = None,
+    log_hash: str | None = None,
+    commit: str | None = None,
+    extra: dict | None = None,
+) -> dict:
+    """Build an ``agentlab-run/1`` experiment-run record dict."""
+    if status not in _RUN_STATUSES:
+        raise ValueError(
+            f"status must be one of {list(_RUN_STATUSES)}, got {status!r}"
+        )
+    return {
+        "schema": _RUN_SCHEMA,
+        "task_hash": task_hash,
+        "lab_id": lab_id,
+        "metric_name": metric_name,
+        "metric_value": metric_value,
+        "status": status,
+        "passport_slug": passport_slug,
+        "log_hash": log_hash,
+        "commit": commit,
+        "extra": dict(extra) if extra else {},
+        "created_at": now_iso(),
+    }

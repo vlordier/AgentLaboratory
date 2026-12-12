@@ -57,6 +57,15 @@ Rules:
   into LLM-generated code) and the `query_model` signature unchanged.
 - Tests live in `tests/` (mocked, no network/API keys); run with
   `uv run pytest -q` before committing.
+- Phase 0/1 decentralisation foundation is implemented: `identity.py`
+  (Ed25519 lab keys, encrypted key custody), `artifacts.py`
+  (content-addressed signed artifact store + task/run schemas),
+  `coordination.py` (hash-chained claim/lease ledger + hardware
+  passport matching), `sandbox.py` (scrubbed subprocess execution),
+  `discovery.py` (signed announcement log), `reputation.py`
+  (replication comparison + signed receipts), `searchindex.py`
+  (local BM25 + federated merge), `node.py` (`agentlab node`
+  init/doctor/passport/status CLI). Governance: `docs/GOVERNANCE.md`.
 - Autonomous experiment loops follow the autoresearch concept
   (`docs/AUTORESEARCH.md`, template in `autoresearch/program.md`): one
   candidate file, fixed time budget, fixed metric, `results.tsv`
