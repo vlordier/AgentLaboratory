@@ -218,6 +218,45 @@ Current centralisation points to remove, in order:
   and chaos tests (kill nodes mid-claim, corrupt artifacts, Byzantine
   metric reports) in CI.
 
+### Minimum viable network — what else is needed beyond the four legs
+
+Storage + compute + versioning (git) + agents cover *payload*; a first real
+cross-lab run additionally needs these, in build order:
+
+1. **Identity & signing** — Ed25519 lab keys; every artifact, claim, pin,
+   and receipt signed. Without attribution, storage/compute/versioning
+   cannot tell whose result anything is.
+2. **Schemas as contracts** — versioned artifact/task/passport formats
+   (§1, `HARDWARE.md`) that agents produce and consume; labs pin the
+   schema versions they speak.
+3. **Discovery & announcement** — how a node learns that tasks/artifacts
+   exist: git-remote/Radicle sync for the record, gossipsub topics for
+   live announcements, seed peers for bootstrap.
+4. **Coordination** — task claim + lease protocol (§1) with node-side
+   hardware-passport matching; expiry returns tasks to the pool.
+5. **Sandboxed execution** — pinned containers, resource limits from the
+   task envelope, scrubbed env: agents will run *other labs'* candidate
+   code, so this is safety-critical, not optional polish.
+6. **Verification & reputation** — ≥2-node replication with metric
+   comparison, a dispute record format, and signed contribution receipts
+   (the reputation ledger; a signed append-only log in git suffices).
+7. **Indexing/search** — local embedding index per node + federated query
+   over topic peers, so agents can actually find prior papers/runs;
+   without it network memory is write-only.
+8. **Key custody & privacy** — encrypted key backups, rotation/revocation
+   as signed artifacts; client-side encryption + capability tokens for
+   unpublished payloads (§storage rules).
+9. **Node UX** — `agentlab node`: one-command join on a laptop (M4
+   profile), runs the hardware probe, publishes its passport, then
+   claims work. If joining takes a weekend, the network won't form.
+10. **Governance (initially social)** — fork/merge norms, who may change
+    schemas, how disputes escalate. Codify only what breaks.
+
+Explicitly **not** needed for the MVP: a token/chain, global consensus,
+a central server/index, a collaborative editor (CRDT), or a compute
+marketplace (§decentralised compute — all are Phase-3+ options layered
+under unchanged artifact formats).
+
 ## 6. Non-goals / honest limits
 
 - **No token/NFT incentive layer by default.** Contribution accounting is
