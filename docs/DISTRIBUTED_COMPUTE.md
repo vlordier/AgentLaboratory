@@ -176,7 +176,14 @@ and the master-checkpoint → per-target export pipeline
 (`artifacts.make_export_manifest`, one signed export + target-class
 eval per hardware class).
 
-## 5. Build order from here
+## 5. Campaigns: the unit that binds training pool → inference target
+
+A campaign (`agentlab-campaign/1`) fixes a model, a training pool, and a
+*target hardware class* whose device is the ground-truth metric — the
+worked V100-train/M4-infer example and the fleet-maximisation rules are
+in [`CAMPAIGNS.md`](CAMPAIGNS.md).
+
+## 6. Build order from here
 
 1. **Inference earning via spot-checks** — canary suite over OpenAI-compat
    backends (known-answer prompts per passport class); wire minting into

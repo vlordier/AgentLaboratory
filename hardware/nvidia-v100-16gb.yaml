@@ -1,0 +1,44 @@
+# Hardware profile — Volta V100: the cheap-training-workhorse class.
+# Public spec figures (approx.); real nodes publish measured passports.
+# The 32 GB sibling (V100 32GB HBM2) doubles memory at identical compute.
+device: NVIDIA V100 (16GB shown; 32GB variant exists)
+vendor: nvidia
+class: nvidia-cuda
+compute_capability: "7.0 (Volta)"
+memory_gb: 16
+memory_kind: HBM2 (discrete VRAM)
+bandwidth_gbps_approx: 900
+interconnect: PCIe or NVLink v2 (up to 300 GB/s, node-dependent)
+
+# Volta constraints that passports exist to surface:
+# - FP16 tensor cores YES; BF16 tensor cores NO (SM80+), TF32 NO, FP8 NO.
+#   Train in FP16 with GradScaler + FP32 master weights (PyTorch AMP),
+#   or FP32 outright for small models. BF16 plans silently crawl.
+# - FlashAttention-2 needs Ampere+; use SDPA math/mem-efficient backends.
+# - vLLM/FlashInfer-class serving stacks have largely dropped SM70:
+#   V100s are trainers/preprocessors/replicators, not modern servers.
+# Why they matter anyway: dirt-cheap per hour on spot markets, 16-32GB
+# HBM, and perfectly capable of FP16 training, LoRA fine-tuning,
+# distillation workers, RL rollouts, data preprocessing and eval
+# replication. Abundance beats elegance for bulk compute.
+# Inference on this class (not its strength, but possible for replication):
+# FP16 weights ~13.8GB fit in 16GB with minimal KV; prefer HF SDPA or
+# llama.cpp with GPU offload over vLLM (SM70 support dropped upstream).
+olmoe:
+  recommended_runtime: llama.cpp / HF transformers (SDPA, fp16) for eval replication
+  env:
+    OLMOE_BASE_URL: http://localhost:8080/v1
+    OLMOE_MODEL: allenai/OLMoE-1B-7B-0125-Instruct
+  precision: fp16
+
+training:
+  recommended_stack: PyTorch AMP (fp16 + GradScaler, fp32 master weights)
+  precision: fp16 (never bf16/fp8 on this class)
+  fits: LoRA/full fine-tune of <=7B-class models with checkpointing on 16GB;
+        DiLoCo local workers (docs/DISTRIBUTED_COMPUTE.md)
+  not_for: [bf16/fp8 tensor-core paths, FlashAttention-2, vLLM serving]
+
+# Role in a V100 -> M4 campaign (docs/CAMPAIGNS.md worked example):
+#   train_pool: DiLoCo workers, data prep, distillation, RL rollouts
+#   target_inference: NOT here — exports target M4-class devices
+role: cheap bulk training + preprocessing fleet

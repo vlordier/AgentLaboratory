@@ -60,6 +60,7 @@ BANDWIDTH_SPEC = [
     ("A100-SXM4-80GB", 1935, "nvidia"),
     ("A100-SXM4-40GB", 1555, "nvidia"),
     ("A100", 1555, "nvidia"),
+    ("V100", 900, "nvidia"),
     ("MI300X", 5300, "amd"),
     ("MI250X", 3277, "amd"),
 ]
@@ -172,6 +173,9 @@ def recommend(passport: dict) -> dict:
         elif major == 8:  # Ampere (A100): no FP8 tensor cores
             runtime = "vLLM (AWQ/GPTQ Marlin or bf16) — scripts/serve_olmoe_vllm.sh"
             dtype = "bf16, or INT8/INT4 weight-only (Marlin/AWQ); FP8 is weight-only fallback"
+        elif major == 7:  # Volta (V100): FP16 tensor only, no BF16/FlashAttn-2
+            runtime = "PyTorch training (AMP fp16) / preprocessing / replication — not modern serving stacks"
+            dtype = "fp16 + GradScaler with fp32 master weights (NO bf16/fp8 tensor paths on SM70)"
         else:
             runtime = "vLLM (bf16) — scripts/serve_olmoe_vllm.sh"
             dtype = "bf16"

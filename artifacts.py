@@ -35,6 +35,7 @@ __all__ = [
     "make_task_envelope",
     "make_experiment_run",
     "make_export_manifest",
+    "make_campaign",
     "now_iso",
 ]
 
@@ -387,6 +388,65 @@ def make_export_manifest(
             if eval_metric_name is not None
             else None
         ),
+        "extra": dict(extra) if extra else {},
+        "created_at": now_iso(),
+    }
+
+
+_CAMPAIGN_SCHEMA = "agentlab-campaign/1"
+_STACK_DIMENSIONS = {"engine", "architecture", "data", "training", "quantization", "serving"}
+
+
+def make_campaign(
+    *,
+    model_name: str,
+    train_pool_classes: list[str],
+    target_class: str,
+    target_passport_slug: str,
+    metric_name: str,
+    metric_direction: str = "maximize",
+    stack_dimensions: list[str] | None = None,
+    master_format: str = "safetensors",
+    export_format: str = "gguf",
+    export_quantization: str = "Q4_K_M",
+    time_budget_s: int = 300,
+    data_class: str = "public",
+    extra: dict | None = None,
+) -> dict:
+    """Build an ``agentlab-campaign/1`` research-campaign record.
+
+    A campaign is the unit of research in the hardware-targeted design
+    (docs/CAMPAIGNS.md): optimise a *model* for a *target hardware
+    class*, experimenting anywhere in the stack (inference engine,
+    architecture, data, training recipe, quantization, serving) while
+    the metric is measured on the target class. Training may run on an
+    entirely different pool (e.g. cheap V100s) than the inference target
+    (e.g. Apple M4 laptops): the master checkpoint is hardware-neutral
+    and each target export/eval is a tracked artifact.
+    """
+    if not train_pool_classes:
+        raise ValueError("train_pool_classes must be non-empty")
+    if metric_direction not in {"maximize", "minimize"}:
+        raise ValueError("metric_direction must be 'maximize' or 'minimize'")
+    dims = list(stack_dimensions) if stack_dimensions else sorted(_STACK_DIMENSIONS)
+    unknown = set(dims) - _STACK_DIMENSIONS
+    if unknown:
+        raise ValueError(f"unknown stack dimensions {sorted(unknown)}; allowed {sorted(_STACK_DIMENSIONS)}")
+    if data_class not in {"public", "lab-private", "secret-until-reveal", "regulated"}:
+        raise ValueError("data_class must be public|lab-private|secret-until-reveal|regulated")
+    return {
+        "schema": _CAMPAIGN_SCHEMA,
+        "model_name": model_name,
+        "master_format": master_format,
+        "train_pool_classes": list(train_pool_classes),
+        "target_class": target_class,
+        "target_passport_slug": target_passport_slug,
+        "export_format": export_format,
+        "export_quantization": export_quantization,
+        "metric": {"name": metric_name, "direction": metric_direction},
+        "stack_dimensions": dims,
+        "time_budget_s": int(time_budget_s),
+        "data_class": data_class,
         "extra": dict(extra) if extra else {},
         "created_at": now_iso(),
     }

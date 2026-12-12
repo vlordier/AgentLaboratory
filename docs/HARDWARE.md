@@ -122,6 +122,17 @@ BF16 / 64 KiB FP8, 4096 context (`OLMOE.md`).
   This is the “datacenter-only tricks” column of `OLMOE.md` §4 becoming
   applicable — only when the passport proves the fabric exists.
 
+### Cheap legacy CUDA — V100 (SM70, 16/32 GB)
+
+The training-fleet workhorse where spot capacity is plentiful: HBM2
+~900 GB/s proves bandwidth isn't the constraint — *software* is. FP16
+tensor cores only (no BF16/FP8 tensor paths, no FlashAttention-2, modern
+serving stacks dropped SM70). Playbook: PyTorch AMP FP16 + FP32 master
+weights, DiLoCo workers, preprocessing, distillation, replication.
+Profile: [`hardware/nvidia-v100-16gb.yaml`](../hardware/nvidia-v100-16gb.yaml).
+Its natural partner is an M4 inference fleet — see the worked campaign
+in [`CAMPAIGNS.md`](CAMPAIGNS.md).
+
 ### CPU-only / edge nodes
 
 - GGUF Q4 with `--cpu-moe` expert tiering into system RAM (the one

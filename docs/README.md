@@ -13,6 +13,7 @@
 | [DISTRIBUTED_COMPUTE.md](DISTRIBUTED_COMPUTE.md) | Distributed training (DiLoCo/Hivemind/Petals/Gensyn/Prime Intellect), three inference modes, and the credit market specification |
 | [GOVERNANCE.md](GOVERNANCE.md) | Fork rights, schema versioning, disputes, key revocation, licences |
 | [PRIVACY.md](PRIVACY.md) | Threat model, data classes, sealed artifacts, private training (secure agg/DP/split/TEE), inference privacy ladder, serving others, cross-hardware train→export→infer pipeline |
+| [CAMPAIGNS.md](CAMPAIGNS.md) | Research unit = (model × hardware target): stack-wide optimisation (engine/architecture/data/training/quant/serving), worked V100-train → M4-infer campaign, fleet resource maximisation |
 
 Reading order for the decentralised system: `HARDWARE.md` → `DISTRIBUTED.md`
 → `DISTRIBUTED_COMPUTE.md` → `GOVERNANCE.md`, with `AUTORESEARCH.md` for the
