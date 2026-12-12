@@ -65,7 +65,11 @@ Rules:
   `discovery.py` (signed announcement log), `reputation.py`
   (replication comparison + signed receipts), `searchindex.py`
   (local BM25 + federated merge), `node.py` (`agentlab node`
-  init/doctor/passport/status CLI). Governance: `docs/GOVERNANCE.md`.
+  init/doctor/passport/status CLI), `credits.py` (compute-credit
+  ledger: early-provider epoch multiplier + bounded market
+  multiplier; design in `docs/DISTRIBUTED_COMPUTE.md` incl.
+  distributed training/inference survey). Governance:
+  `docs/GOVERNANCE.md`.
 - Autonomous experiment loops follow the autoresearch concept
   (`docs/AUTORESEARCH.md`, template in `autoresearch/program.md`): one
   candidate file, fixed time budget, fixed metric, `results.tsv`

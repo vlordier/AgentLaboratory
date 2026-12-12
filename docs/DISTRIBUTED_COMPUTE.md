@@ -1,0 +1,177 @@
+# Distributed training, distributed inference & the compute-credit market
+
+Three coupled mechanisms the network needs, and what already exists to build
+on (researched Dec 2026):
+
+1. **Distributed training** — train across many labs' hardware.
+2. **Distributed inference** — serve models from the swarm, not one server.
+3. **Ledger + market** — labs *earn* inference credits by providing verified
+   compute; the earlier they provide, the more credits they mint; a bounded
+   market mechanism regulates mint/spend prices. Implemented in
+   [`credits.py`](../credits.py); this doc is its specification.
+
+## 1. Distributed training — it exists, in four shapes
+
+| Shape | Examples | Mechanism | Internet-fit |
+|---|---|---|---|
+| **DiLoCo-style decentralised training** | [Hivemind](https://github.com/learning-at-home/hivemind) (Learning @ Home, PyTorch, volunteer-scale), Google DiLoCo paper | Each worker trains locally for *k* steps, then a slow outer optimiser (Nesterov/Adafactor) averages the deltas. Infrequent communication ⇒ tolerates high latency and heterogeneity; stragglers just contribute fewer local steps. | **Best fit for a volunteer/lab swarm.** Deltas are artifacts; averaging is a rotating, verifiable role (any node can recompute the average from the delta hashes). |
+| **Pipeline volunteer fine-tuning** | [Petals](https://github.com/bigscience-workshop/petals) (blocks of a large model hosted by volunteers, BitTorrent-style DHT routing; inference *and* LoRA fine-tuning) | Model split block-wise across peers; activations flow peer→peer. | Great when the model fits *nowhere locally*; latency per token is high, capacity is enormous. |
+| **RL / training swarms** | [Gensyn RL Swarm](https://github.com/gensyn-ai/rl-swarm) (open-source RL training over the internet), [Prime Intellect](https://github.com/PrimeIntellect-ai/prime) (pooled GPU compute + RL environments + distributed-training infra) | Rollouts/episodes distributed across contributors; centralised-weight updates or swarm algorithms; verification via re-execution/spot checks. | Fit for RL-style autoresearch at scale; heavier operational surface. |
+| **Classic cluster training** | PyTorch DDP/FSDP, DeepSpeed — *not* decentralised | Tight synchronisation over NVLink/RDMA fabrics. | Intra-datacenter only. In passport terms: a single node advertising a multi-GPU fabric (`HARDWARE.md`). |
+
+### How AgentLab uses DiLoCo (the outer loop *is* our artifact loop)
+
+```
+global checkpoint artifact C0 (content hash, in git/IPFS)
+  ├─ lab A (M4 passport): local steps sized to budget by passport tok/s
+  │     -> delta artifact ΔA   (signed ExperimentRun + checkpoint hash)
+  ├─ lab B (5090): local steps -> ΔB
+  └─ lab C (A100): local steps -> ΔC
+aggregator (rotating, any lab): C1 = outer_average(C0, ΔA, ΔB, ΔC)
+  -> publish C1 artifact + results.tsv row (fixed metric on fixed eval)
+  -> replication: one node re-evaluates C1's metric; mismatch = dispute
+```
+
+- **Compute-normalised local steps:** the task envelope says wall-clock
+  budget; each passport converts budget → local steps via its measured
+  throughput, so fast and slow hardware contribute comparable *epochs*,
+  not comparable step counts (DiLoCo's whole point).
+- **Deltas leak data** (gradient inversion): private datasets ⇒
+  secure aggregation or TEE aggregators; public tasks don't care.
+- **Small-scale first:** autoresearch candidates are usually minutes of
+  training; DiLoCo is for when a winning candidate *graduates* — the
+  local-first loop (`AUTORESEARCH.md`) remains the default.
+
+## 2. Distributed inference — three modes, pick by latency class
+
+| Mode | Examples | Latency | Throughput | Use here |
+|---|---|---|---|---|
+| **Replicated single-node** (whole model per node, data-parallel across swarm) | OLMoE on each lab node via vLLM/SGLang/llama.cpp (`OLMOE.md`, `scripts/`) | lowest | scales linearly with nodes; work-stealing claims | bulk of agent steps; the default |
+| **Cluster-parallel** (one logical model, many devices) | [Exo](https://github.com/exo-explore/exo) (distributed inference across your *own* Apple devices/LAN), llama.cpp RPC layer-splitting, vLLM/SGLang multi-node (datacenter) | medium (LAN) | one big context, one big model | a model that fits no single node but fits your lab (Exo on a Mac cluster) |
+| **Volunteer-pipeline / marketplace** | Petals (blocks across the internet), Bittensor inference subnets (e.g. Chutes SN64), io.net/Akash-hosted endpoints | highest | huge aggregate capacity | overflow capacity; models > any member's RAM; price-discovered via the credit market (§3) |
+
+Notes:
+
+- **MoE across the internet is a research topic, not a product:** routing
+  tokens to remote experts per layer pays a network hop per expert call.
+  Practical today: replicate the whole OLMoE (7B total fits most passports)
+  and data-parallel it; expert parallelism stays a datacenter-fabric
+  feature (`OLMOE.md` §4).
+- **Speculative decoding and prefix caching multiply swarm value:** n-gram
+  drafts are free on every mode; prefix cache locality argues for pinning a
+  lab's recurring agent session to the same replicas (routing hint in the
+  claim record).
+- Every mode presents the same OpenAI-compatible shape to `inference.py`;
+  the backend label in provenance records which mode served the tokens
+  (needed for honest credit minting, §3).
+
+## 3. The credit ledger & market
+
+Goal restated: *if you provide compute, you later get inference; the
+**earlier** you provide compute, the **more** inference credits you get;
+a market mechanism regulates the exchange.* Implemented in
+[`credits.py`](../credits.py) (`CreditLedger`, hash-chained signed JSONL —
+same pattern as `reputation.ReceiptLedger`; syncs like the announcement
+log; checkpoint roots anchor into git/Radicle commits. No blockchain.)
+
+### 3.1 Earning — only for verified work
+
+Credits mint **only** against verification, never for self-reported effort:
+
+- inference tokens: spot-checks (canary prompts with known answers) +
+  replication sampling — a node claiming tokens it didn't produce fails
+  canaries and loses claim priority;
+- training/experiment seconds: the replicated `ExperimentRun` + receipt
+  (`reputation.py`) a node already produces in the autoresearch loop;
+- capacity provision: passport canary benchmarks, re-run periodically.
+
+Reference units (before multipliers): 1 credit-base per 1k tokens
+(inference/training) or per hour (capacity-time × hardware factor).
+`hardware_factor` (≈ passport bandwidth ÷ reference 273 GB/s M4-Pro)
+applies to capacity-time; token work deliberately earns per-token flat —
+faster hardware wins by *volume per hour*, not a per-token windfall.
+
+### 3.2 Early-provider premium (the “earlier = more” rule)
+
+```
+epoch_multiplier(t) = 1 + A · exp(−age_days(t) / τ)      A=2, τ=180d
+genesis: 3.00×   +180d: ~1.74×   +360d: ~1.27×   +720d: ~1.04×
+```
+
+Rationale: at genesis compute is scarce and every early node de-risks the
+network; as supply grows the same hour is worth less *as an incentive*,
+so the premium decays to the neutral 1.0× floor (never below — providing
+compute always earns). Sybil guard: the premium is per *verified unique
+passport + reputation tenure*, capped by replication-verified volume, so
+spinning up fake early identities to farm the multiplier fails the
+verification in §3.1.
+
+### 3.3 Market regulation (bounded, counter-cyclical)
+
+```
+market_multiplier(u) = clamp(0.5 + 1.5·u, 0.5, 2.0)   u = queue utilisation ∈ [0,1]
+```
+
+- Network saturated (u→1): mint rate ↑2× (supply is rewarded exactly when
+  scarce) *and* inference prices in credits rise (demand is rationed).
+- Network idle (u→0): mint cools to 0.5×; nobody farms credits into a void.
+- Bounds are protocol constants, versioned like schemas — a lab pinning
+  `agentlab-credit/1` knows the regulation knobs never move silently.
+
+Plus two flow controls: a **protocol fee** (default 1% of spends-to-a-lab,
+to `lab:treasury`, funding verifiers/replicators) and optional **expiry**
+(earns older than `expiry_days` stop counting in balances — demurrage
+against dragon-hoarding; early premium comes from the multiplier, which
+is earned at mint time and doesn't need infinite shelf life).
+
+### 3.4 Spending & anti-gaming
+
+- Balance = replay of the signed ledger; spend > balance is rejected at
+  issue time (`InsufficientCreditsError`).
+- **No self-payment** (wash trading rejected — you cannot mint yourself
+  volume by “buying” your own inference).
+- Spends name a reason + counterparty; the serving node's tokens are
+  themselves earnable/spot-checkable by the payer side (both sides have
+  evidence).
+- Cross-fork double-spends are detectable by replay divergence; remedy is
+  reputation slashing per `GOVERNANCE.md`, not consensus machinery.
+
+### 3.5 Worked example
+
+1k-token units, A=2, τ=180d, neutral market (u=0.5 ⇒ 1.25×):
+
+| Lab | When | Work | Base | ×epoch | ×market | Credits |
+|---|---|---|---|---|---|---|
+| Early M4 lab (day 0) | genesis | 100k inference tokens | 100 | 3.00 | 1.25 | **375** |
+| Same work, day 720 | mature | 100k inference tokens | 100 | 1.04 | 1.25 | **130** |
+| 5090 capacity, day 0, hot queue | genesis, u=1 | 1 h × factor 6.56 | 6.56 | 3.00 | 2.00 | **39.4** |
+
+Spend: 375 credits ≈ 300k tokens at the genesis-era price (1 credit per
+800 tokens at u=0.5) — earlier provision literally buys ~3× the later
+inference. As utilisation rises, both earn-rates and prices move together,
+which is the regulation doing its job.
+
+### 3.6 What this deliberately is not
+
+- **Not a token.** No chain, no emission schedule to speculate on, no
+  external market to crash. Credits are an internal accounting unit
+  anchored by signed ledgers + git checkpoints (see `DISTRIBUTED.md` §6).
+  If a community later wants external settlement, it settles *against*
+  this ledger instead of replacing it.
+- **Not payment for unverified claims.** Every credit traces to a
+  verification artifact (`reference` field: run hash / receipt / canary id).
+- **Not a salary.** It prices *verified compute*, nothing else — writing a
+  great paper earns reputation (`reputation.py`), which gates review
+  sortition; credits buy FLOPs/tokens. Keeping the two ledgers separate
+  stops money from buying scientific standing.
+
+## 4. Build order from here
+
+1. **Inference earning via spot-checks** — canary suite over OpenAI-compat
+   backends (known-answer prompts per passport class); wire minting into
+   `inference.query_model` provenance. *(next)*
+2. **DiLoCo pilot** — two labs, one small model, delta artifacts +
+   rotating aggregator; metric via the existing replication path.
+3. **Market loop closure** — node daemon prices inference by class +
+   utilisation, spends/earns through `credits.py` end-to-end in a
+   two-lab run; tune A/τ/bounds from the `results.tsv` of that run.

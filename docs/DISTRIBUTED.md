@@ -81,6 +81,12 @@ Layered recommendation:
   autoresearch artifacts specifically*, once the artifact/replication
   formats have proven out permissionlessly. If it dies, nothing core was
   built on it.
+- **Distributed training/inference + credit market:** see
+  [`DISTRIBUTED_COMPUTE.md`](DISTRIBUTED_COMPUTE.md) — DiLoCo/Hivemind and
+  Petals/Exo survey, three inference modes, and the implemented
+  time-weighted credit ledger (`credits.py`): verified compute earns
+  credits, early providers mint at up to 3×, a bounded utilisation-based
+  market multiplier regulates mint/price.
 
 Risks to keep explicit: validator/staker centralisation in incentive
 networks, scalar-score gaming (Goodhart), token volatility, latency and

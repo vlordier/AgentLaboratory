@@ -27,4 +27,4 @@ __pycache__/
 models/
 # autoresearch working notes (see docs/AUTORESEARCH.md) — never committed
 results.tsv
-run.log
+run.log*.egg-info/

@@ -79,6 +79,7 @@ py-modules = [
     "artifacts",
     "common_imports",
     "coordination",
+    "credits",
     "discovery",
     "identity",
     "inference",
