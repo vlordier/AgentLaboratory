@@ -9,7 +9,7 @@
 
       {"schema": "agentlab-receipt/1",
        "type": "run_kept"|"run_discarded"|"replication_agree"|
-               "replication_disagree"|"review"|"pin",
+               "replication_disagree"|"review"|"pin"|"penalty"|"clawback",
        "subject_lab_id": str, "artifact_hash": str,
        "task_hash": str|None, "metric_value": float|None,
        "lab_id": str, "ts": float, "prev_hash": str,
@@ -23,8 +23,10 @@
 * Reputation score for a lab (see :meth:`ReceiptLedger.reputation`)::
 
       score = replication_agree*2 + run_kept*1 + review*1
-              - replication_disagree*1
+              - replication_disagree*1 - penalty*10 - clawback*2
 
+  ``penalty`` receipts subtract 10 points each and ``clawback``
+  receipts subtract 2 each (both are counted in the reputation dict).
   ``pin`` receipts are counted but carry no score weight, and
   ``run_discarded`` receipts are recorded but neither counted in the
   reputation dict nor weighted.
@@ -74,6 +76,8 @@ RECEIPT_TYPES = {
     "replication_disagree",
     "review",
     "pin",
+    "penalty",
+    "clawback",
 }
 
 
@@ -551,10 +555,13 @@ class ReceiptLedger:
         Score formula::
 
             score = replication_agree*2 + run_kept*1 + review*1
-                    - replication_disagree*1
+                    - replication_disagree*1 - penalty*10 - clawback*2
 
-        (``pin`` counts with weight 0; ``run_discarded`` is recorded in
-        the ledger but is not part of this dict or the score.)
+        (``penalty`` subtracts 10 per receipt and ``clawback``
+        subtracts 2 per receipt; both are counted in the returned
+        dict. ``pin`` counts with weight 0; ``run_discarded`` is
+        recorded in the ledger but is not part of this dict or the
+        score.)
 
         Only records passing :func:`verify_record` (hash + signature +
         derived-lab binding) are counted; forged/unverified records
@@ -567,6 +574,8 @@ class ReceiptLedger:
             "replication_disagree": 0,
             "review": 0,
             "pin": 0,
+            "penalty": 0,
+            "clawback": 0,
         }
         for record in self.read_all():
             if not verify_record(record):
@@ -581,5 +590,7 @@ class ReceiptLedger:
             + counts["run_kept"] * 1
             + counts["review"] * 1
             - counts["replication_disagree"] * 1
+            - counts["penalty"] * 10
+            - counts["clawback"] * 2
         )
         return {**counts, "score": float(score)}

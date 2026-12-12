@@ -386,6 +386,8 @@ def test_receipt_issue_and_reputation_score(tmp_path):
         "replication_disagree": 1,
         "review": 1,
         "pin": 1,
+        "penalty": 0,
+        "clawback": 0,
         "score": 3.0,
     }
     assert ledger.reputation("someone-else")["run_kept"] == 1
@@ -395,6 +397,8 @@ def test_receipt_issue_and_reputation_score(tmp_path):
         "replication_disagree": 0,
         "review": 0,
         "pin": 0,
+        "penalty": 0,
+        "clawback": 0,
         "score": 0.0,
     }
     assert ledger.verify_chain()
@@ -570,3 +574,15 @@ def test_federated_search_k_boundaries_are_allowed():
     index.add("doc", "alpha beta")
     assert [d for d, _ in federated_search("alpha", [index], k=1)] == ["doc"]
     assert [d for d, _ in federated_search("alpha", [index], k=1000)] == ["doc"]
+
+
+def test_penalty_and_clawback_score_math(tmp_path):
+    issuer = _make_identity("lab-issuer-p")
+    ledger = ReceiptLedger(tmp_path / "receipts2.jsonl")
+    ledger.issue(issuer, "replication_agree", "lab-subject", "art-1", ts=2000.0)
+    ledger.issue(issuer, "penalty", "lab-subject", "art-2", ts=2001.0)
+    ledger.issue(issuer, "clawback", "lab-subject", "art-3", ts=2002.0)
+    rep = ledger.reputation("lab-subject")
+    assert rep["penalty"] == 1 and rep["clawback"] == 1
+    # score = replication_agree*2 - penalty*10 - clawback*2 = 2 - 10 - 2
+    assert rep["score"] == -10.0

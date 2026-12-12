@@ -139,13 +139,38 @@ def _safe_float(value: object) -> float | None:
         return None
 
 
+def _finite_positive(value: object) -> float | None:
+    """Finite positive float for ``value``, else ``None`` (bools excluded)."""
+    if isinstance(value, bool):
+        return None
+    val = _safe_float(value)
+    if val is None or not math.isfinite(val) or val <= 0:
+        return None
+    return val
+
+
+def _envelope_extra(envelope: dict) -> dict:
+    extra = (envelope or {}).get("extra")
+    return extra if isinstance(extra, dict) else {}
+
+
+def _envelope_concurrency(envelope: dict) -> float:
+    """Concurrency from ``envelope["extra"]["concurrency"]`` (default 1)."""
+    val = _safe_float(_envelope_extra(envelope).get("concurrency", 1))
+    if val is None or not math.isfinite(val) or val <= 0:
+        return 1.0
+    return val
+
+
 def needed_memory_gb(envelope: dict) -> float:
     """Memory (GB) an envelope needs on a passport.
 
-    ``needed = max(weights_gb.values(), default=0) + kv_gb_per_seq + 2.0``
-    (2 GB activations/runtime headroom), raised to at least the
+    ``needed = max(weights_gb.values(), default=0)
+    + kv_gb_per_seq * concurrency + 2.0``
+    (2 GB activations/runtime headroom; ``concurrency`` is
+    ``extra["concurrency"]``, default 1), raised to at least the
     envelope's explicit ``min_memory_gb`` when that is set.
-    Missing/invalid pieces count as 0.
+    Missing/invalid pieces count as 0 (concurrency falls back to 1).
     """
     weights = (envelope or {}).get("weights_gb") or {}
     weight_values: list[float] = []
@@ -164,6 +189,7 @@ def needed_memory_gb(envelope: dict) -> float:
     needed = (
         max(weight_values, default=0.0)
         + (_safe_float((envelope or {}).get("kv_gb_per_seq")) or 0.0)
+        * _envelope_concurrency(envelope or {})
         + _ACTIVATIONS_HEADROOM_GB
     )
     min_memory = _safe_float((envelope or {}).get("min_memory_gb"))
@@ -186,6 +212,10 @@ def fits_envelope(passport: dict, envelope: dict) -> tuple[bool, list[str]]:
       the passport's ``memory_gb`` (checked only when both are known).
     * Bandwidth: if the envelope sets ``min_bandwidth_gbps`` and the
       passport sets ``bandwidth_gbps_spec``, spec must be >= the minimum.
+    * Benchmark: if ``extra["require_benchmark"]`` is truthy, the
+      passport must carry a finite positive measured ``benchmark_tok_s``;
+      a spec-only (unverified) passport fails with a
+      "no measured benchmark" reason.
     * Runtime (ANY-match): if ``runtime_needs`` is non-empty, at least
       one entry must be satisfied — ``cpu`` always; ``metal``/``apple``
       need class ``apple-silicon-unified``; ``cuda`` needs
@@ -204,7 +234,7 @@ def fits_envelope(passport: dict, envelope: dict) -> tuple[bool, list[str]]:
     if memory_gb is not None and memory_gb < needed:
         reasons.append(
             f"insufficient memory: need {needed:.2f} GB "
-            f"(max weights + KV per seq + 2.0 GB headroom"
+            f"(max weights + KV per seq x concurrency + 2.0 GB headroom"
             + (
                 f", min_memory_gb {float(envelope.get('min_memory_gb')):.2f} GB"
                 if _safe_float(envelope.get("min_memory_gb")) is not None
@@ -220,6 +250,14 @@ def fits_envelope(passport: dict, envelope: dict) -> tuple[bool, list[str]]:
             f"insufficient memory bandwidth: need >= {min_bw:.1f} GB/s, "
             f"have {spec_bw:.1f} GB/s"
         )
+
+    if _envelope_extra(envelope).get("require_benchmark"):
+        if _finite_positive(passport.get("benchmark_tok_s")) is None:
+            reasons.append(
+                "no measured benchmark: envelope requires a finite "
+                "positive benchmark_tok_s on the passport but none is "
+                f"present (benchmark_tok_s={passport.get('benchmark_tok_s')!r})"
+            )
 
     needs_raw = envelope.get("runtime_needs") or []
     if isinstance(needs_raw, str):
@@ -296,34 +334,72 @@ def fits_envelope(passport: dict, envelope: dict) -> tuple[bool, list[str]]:
     return (not reasons, reasons)
 
 
-def match_score(passport: dict, envelope: dict) -> float:
+def match_score(
+    passport: dict,
+    envelope: dict,
+    price_credits: float | None = None,
+    target_class: str | None = None,
+) -> float:
     """Score a passport for an envelope; higher is better. Deterministic.
 
     Returns ``0.0`` when the passport does not fit (:func:`fits_envelope`).
     Otherwise::
 
         score = bandwidth * (1 + headroom_ratio)
-        bandwidth = passport["bandwidth_gbps_spec"] or 100.0 if unset
         headroom_ratio = clamp((memory_gb - needed) / needed, 0, 2)
 
     where ``needed`` is :func:`needed_memory_gb`. When ``memory_gb`` is
     unknown the headroom ratio is 0 (score is just the bandwidth term).
     The clamp caps the headroom bonus at +200% so a huge-memory,
     low-bandwidth node cannot outscore fast memory without bound.
+
+    Bandwidth term: a measured ``benchmark_tok_s`` (finite positive) is
+    trusted at face value; an unverified spec figure is discounted —
+    ``(bandwidth_gbps_spec or 100.0) * 0.5`` — so a passport claiming a
+    huge spec bandwidth without a measurement cannot outscore measured
+    hardware at the same nominal bandwidth.
+
+    Optional adjustments (applied after the base score, in this order):
+
+    * ``price_credits``: when given (finite positive), the score is
+      divided by ``1 + max(0, price_credits)`` — price matters, so a
+      cheap node is preferred at equal speed.
+    * ``target_class`` (falling back to ``envelope["target_class"]``
+      when the argument is not given): when the passport's ``class``
+      equals it, the score gets a x1.5 affinity bonus.
     """
     fits, _reasons = fits_envelope(passport, envelope)
     if not fits:
         return 0.0
+    passport = passport or {}
+    envelope = envelope or {}
     needed = needed_memory_gb(envelope)
-    memory_gb = _safe_float((passport or {}).get("memory_gb"))
+    memory_gb = _safe_float(passport.get("memory_gb"))
     if memory_gb is not None and needed > 0:
         headroom_ratio = max(0.0, min(2.0, (memory_gb - needed) / needed))
     else:
         headroom_ratio = 0.0
-    bw_raw = (passport or {}).get("bandwidth_gbps_spec")
-    bw = _safe_float(bw_raw)
-    bandwidth = bw if bw is not None else 100.0
-    return float(bandwidth * (1.0 + headroom_ratio))
+    benchmark = _finite_positive(passport.get("benchmark_tok_s"))
+    if benchmark is not None:
+        bandwidth = benchmark
+    else:
+        spec = _finite_positive(passport.get("bandwidth_gbps_spec"))
+        bandwidth = (spec if spec is not None else 100.0) * 0.5
+    score = float(bandwidth * (1.0 + headroom_ratio))
+
+    price = _safe_float(price_credits)
+    if price is not None and price > 0:
+        if math.isfinite(price):
+            score /= 1.0 + max(0.0, price)
+        else:
+            score = 0.0
+
+    effective_target = (
+        target_class if target_class is not None else envelope.get("target_class")
+    )
+    if effective_target and str(passport.get("class") or "") == str(effective_target):
+        score *= 1.5
+    return float(score)
 
 
 # --- ClaimLedger ------------------------------------------------------------
@@ -413,7 +489,8 @@ class ClaimLedger:
          "task_hash": str, "lab_id": str, "issued_at": float,
          "lease_expires": float|None, "prev_hash": str,
          "record_hash": str, "signature": hex,
-         "signer_public_key": hex-of-DER}
+         "signer_public_key": hex-of-DER,
+         "deposit_credits": float (claim records only, default 0.0)}
 
     ``record_hash`` is ``sha256(canonical_json(record minus signature
     and record_hash))``; ``prev_hash`` is the previous record's hash or
@@ -579,11 +656,17 @@ class ClaimLedger:
         identity: object,
         issued_at: float,
         lease_expires: float | None,
+        deposit_credits: float | None = None,
     ) -> dict:
         """Append under the file lock (see :meth:`_locked`)."""
         with self._locked():
             return self._append_record_locked(
-                record_type, task_hash, identity, issued_at, lease_expires
+                record_type,
+                task_hash,
+                identity,
+                issued_at,
+                lease_expires,
+                deposit_credits=deposit_credits,
             )
 
     def _append_record_locked(
@@ -593,6 +676,7 @@ class ClaimLedger:
         identity: object,
         issued_at: float,
         lease_expires: float | None,
+        deposit_credits: float | None = None,
     ) -> dict:
         # Validate identity shape before touching the file.
         lab_id = _resolve_lab_id(identity)
@@ -628,6 +712,8 @@ class ClaimLedger:
             "prev_hash": prev_hash,
             "signer_public_key": signer_hex,
         }
+        if deposit_credits is not None:
+            base["deposit_credits"] = float(deposit_credits)
         record_hash = hashlib.sha256(_canonical_json_bytes(base)).hexdigest()
         signed_payload = {**base, "record_hash": record_hash}
         signature = _resolve_signature(identity, signed_payload)
@@ -647,45 +733,98 @@ class ClaimLedger:
 
     # -- public API ---------------------------------------------------------
 
+    def _renewal_count(self, task_hash: str, derived_lab: str) -> int:
+        """Claims by ``derived_lab`` for ``task_hash`` since its last release.
+
+        Replays *verified* records (hash + derived-lab binding +
+        signature when a verifier is available) in file order: a
+        verified claim by this lab increments the count, a verified
+        release by this lab resets it to 0. Unverified records and
+        records for other tasks/labs are ignored.
+        """
+        verify_fn = self._resolved_verify_fn()
+        count = 0
+        for rec in self.read_records():
+            if str(rec.get("task_hash")) != str(task_hash):
+                continue
+            if str(rec.get("lab_id")) != str(derived_lab):
+                continue
+            if not self._record_is_verified(rec, verify_fn=verify_fn):
+                continue
+            if rec.get("type") == "claim":
+                count += 1
+            elif rec.get("type") == "release":
+                count = 0
+        return count
+
     def claim(
         self,
         task_hash: str,
         identity,
         lease_s: float = 600,
         now: float | None = None,
+        deposit_credits: float = 0.0,
     ) -> dict:
         """Claim ``task_hash`` for ``identity``'s lab; return the record.
 
         Raises :class:`AlreadyClaimedError` if an *unexpired* claim by
         a *different* lab exists. Re-claiming by the owning lab is a
         renewal (a fresh record extending the lease). Expired or
-        released claims never block.
+        released claims never block another lab.
 
-        ``lease_s`` (when not ``None``) must be finite with
-        ``0 < lease_s <= 7*86400``; otherwise ``ValueError``.
-        ``lease_s=None`` keeps the legacy never-expiring lease.
+        ``lease_s`` must be finite with ``0 < lease_s <= 7*86400``;
+        ``lease_s=None`` (the legacy never-expiring lease) now raises
+        ``ValueError``, as does any other out-of-bounds value.
+
+        ``deposit_credits`` (default 0.0) must be finite and >= 0;
+        it is recorded verbatim in the claim record as
+        ``"deposit_credits"`` (signed, under the record hash).
+
+        Renewal cap: renewals are counted by replaying verified
+        records — the number of prior claim records by this lab
+        (derived from its public key) for this task since its last
+        release. A new claim that would be the 4th in that run
+        (i.e. >= 3 prior claims) raises
+        ``ValueError("renewal cap reached")`` and appends nothing;
+        releasing the task resets the count.
+
         The read-modify-append runs under the ledger file lock.
         """
-        if lease_s is not None:
-            if isinstance(lease_s, bool):
-                raise ValueError("lease_s must be a finite number")
-            try:
-                lease_val = float(lease_s)  # type: ignore[arg-type]
-            except (TypeError, ValueError, OverflowError) as exc:
-                raise ValueError("lease_s must be a finite number") from exc
-            if (
-                not math.isfinite(lease_val)
-                or lease_val <= 0
-                or lease_val > 7 * 86400
-            ):
-                raise ValueError(
-                    "lease_s must be finite and 0 < lease_s <= 604800, "
-                    f"got {lease_s!r}"
-                )
-        else:
-            lease_val = None
+        if lease_s is None:
+            raise ValueError(
+                "lease_s must be a finite number (got None); "
+                "never-expiring leases are no longer allowed"
+            )
+        if isinstance(lease_s, bool):
+            raise ValueError("lease_s must be a finite number")
+        try:
+            lease_val = float(lease_s)  # type: ignore[arg-type]
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("lease_s must be a finite number") from exc
+        if (
+            not math.isfinite(lease_val)
+            or lease_val <= 0
+            or lease_val > 7 * 86400
+        ):
+            raise ValueError(
+                "lease_s must be finite and 0 < lease_s <= 604800, "
+                f"got {lease_s!r}"
+            )
+        if isinstance(deposit_credits, bool):
+            raise ValueError("deposit_credits must be a finite number >= 0")
+        try:
+            deposit_val = float(deposit_credits)  # type: ignore[arg-type]
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(
+                "deposit_credits must be a finite number >= 0"
+            ) from exc
+        if not math.isfinite(deposit_val) or deposit_val < 0:
+            raise ValueError(
+                f"deposit_credits must be finite and >= 0, got {deposit_credits!r}"
+            )
         issued_at = float(time.time() if now is None else now)
         lab_id = _resolve_lab_id(identity)
+        derived_lab = _derived_lab_from_identity(identity)
         with self._locked():
             active = self.active_claims(now=issued_at)
             existing = active.get(str(task_hash))
@@ -695,11 +834,18 @@ class ClaimLedger:
                     f"{existing.get('lab_id')!r} until "
                     f"{existing.get('lease_expires')!r}"
                 )
+            if self._renewal_count(str(task_hash), derived_lab) >= 3:
+                raise ValueError("renewal cap reached")
             lease_expires = (
                 issued_at + lease_val if lease_val is not None else None
             )
             return self._append_record_locked(
-                "claim", str(task_hash), identity, issued_at, lease_expires
+                "claim",
+                str(task_hash),
+                identity,
+                issued_at,
+                lease_expires,
+                deposit_credits=deposit_val,
             )
 
     def release(

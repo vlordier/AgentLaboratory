@@ -16,6 +16,7 @@ from artifacts import (
     canonical_json,
     content_hash,
     make_experiment_run,
+    make_export_manifest,
     make_task_envelope,
     now_iso,
 )
@@ -372,6 +373,7 @@ def test_task_envelope_defaults():
         "context_tokens": 4096,
         "min_memory_gb": None,
         "min_bandwidth_gbps": None,
+        "target_class": None,
         "runtime_needs": [],
         "extra": {},
     }
@@ -390,9 +392,11 @@ def test_task_envelope_custom_values():
         context_tokens=8192,
         min_memory_gb=16.0,
         min_bandwidth_gbps=10.0,
+        target_class="nvidia-cuda",
         runtime_needs=["cuda"],
         extra={"seed": 1},
     )
+    assert envelope["target_class"] == "nvidia-cuda"
     assert envelope["metric"] == {"name": "loss", "direction": "minimize"}
     assert envelope["weights_gb"] == {"7b": 4.0}
     assert envelope["runtime_needs"] == ["cuda"]
@@ -465,3 +469,61 @@ def test_experiment_run_rejects_bad_status():
             metric_value=1.0,
             status="exploded",
         )
+
+
+# ---------------------------------------------------------------------------
+# make_export_manifest (export gate: target-class eval required)
+# ---------------------------------------------------------------------------
+
+
+def _export_kwargs(**over):
+    base = {
+        "master_hash": "abc123",
+        "target_passport_slug": "apple-m4-pro-48gb",
+        "target_class": "apple-silicon-unified",
+        "format": "gguf",
+        "quantization": "Q4_K_M",
+        "dtype": "mixed",
+        "source_lab_id": "lab:a",
+        "eval_metric_name": "val_loss",
+        "eval_metric_value": 1.23,
+    }
+    base.update(over)
+    return base
+
+
+def test_export_manifest_with_eval():
+    manifest = make_export_manifest(**_export_kwargs())
+    assert manifest["schema"] == "agentlab-export/1"
+    assert manifest["eval_metric"] == {"name": "val_loss", "value": 1.23}
+    json.dumps(manifest)
+
+
+def test_export_manifest_zero_eval_value_is_allowed():
+    # 0.0 is a real measurement, not a missing value.
+    manifest = make_export_manifest(**_export_kwargs(eval_metric_value=0.0))
+    assert manifest["eval_metric"] == {"name": "val_loss", "value": 0.0}
+
+
+@pytest.mark.parametrize(
+    "over",
+    [
+        {"eval_metric_name": None, "eval_metric_value": None},
+        {"eval_metric_name": None},
+        {"eval_metric_value": None},
+        {"eval_metric_name": "val_loss", "eval_metric_value": None},
+        {"eval_metric_name": None, "eval_metric_value": 1.23},
+    ],
+)
+def test_export_manifest_without_eval_raises(over):
+    # Export gate: both eval fields are required, not None.
+    with pytest.raises(ValueError, match="eval"):
+        make_export_manifest(**_export_kwargs(**over))
+
+
+def test_export_manifest_missing_eval_kwarg_raises():
+    kwargs = _export_kwargs()
+    del kwargs["eval_metric_name"]
+    del kwargs["eval_metric_value"]
+    with pytest.raises(ValueError, match="eval"):
+        make_export_manifest(**kwargs)

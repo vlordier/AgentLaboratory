@@ -270,18 +270,20 @@ def test_match_score_zero_when_not_fitting():
 
 def test_match_score_formula_and_caps():
     env = envelope()  # needed 16.3
-    # memory == needed -> headroom 0 -> score == bandwidth
+    # Spec-only passports get the 0.5 unverified discount:
+    # (1000 * 0.5) * (1 + headroom).
+    # memory == needed -> headroom 0 -> score == discounted bandwidth
     passport = nvidia_passport(memory_gb=16.3, bandwidth_gbps_spec=1000.0)
-    assert match_score(passport, env) == pytest.approx(1000.0)
+    assert match_score(passport, env) == pytest.approx(500.0)
     # memory == 2*needed -> headroom 1.0 -> score == 2*bandwidth
     passport = nvidia_passport(memory_gb=32.6, bandwidth_gbps_spec=1000.0)
-    assert match_score(passport, env) == pytest.approx(2000.0)
+    assert match_score(passport, env) == pytest.approx(1000.0)
     # memory == 10*needed -> headroom clamped to 2 -> score == 3*bandwidth
     passport = nvidia_passport(memory_gb=163.0, bandwidth_gbps_spec=1000.0)
-    assert match_score(passport, env) == pytest.approx(3000.0)
-    # unknown bandwidth -> 100.0 default; unknown memory -> headroom 0
+    assert match_score(passport, env) == pytest.approx(1500.0)
+    # unknown bandwidth -> (100.0 default) * 0.5; unknown memory -> headroom 0
     passport = nvidia_passport(memory_gb=None, bandwidth_gbps_spec=None)
-    assert match_score(passport, env) == pytest.approx(100.0)
+    assert match_score(passport, env) == pytest.approx(50.0)
 
 
 def test_match_score_ordering():
@@ -298,6 +300,118 @@ def test_match_score_ordering():
     roomy = nvidia_passport(memory_gb=48.9, bandwidth_gbps_spec=1000.0)
     tight = nvidia_passport(memory_gb=16.3, bandwidth_gbps_spec=1000.0)
     assert match_score(roomy, env) > match_score(tight, env)
+
+
+def test_needed_memory_scales_kv_with_concurrency():
+    # Default concurrency 1: 13.8 + 0.5*1 + 2.0 = 16.3 (unchanged).
+    assert needed_memory_gb(envelope()) == pytest.approx(16.3)
+    # concurrency 4: 13.8 + 0.5*4 + 2.0 = 17.8
+    assert (
+        needed_memory_gb(envelope(extra={"concurrency": 4}))
+        == pytest.approx(17.8)
+    )
+    # A passport that fit at concurrency 1 may not fit at concurrency 8.
+    tight = nvidia_passport(memory_gb=17.0)
+    fits, _ = fits_envelope(tight, envelope())
+    assert fits is True
+    fits, reasons = fits_envelope(
+        tight, envelope(extra={"concurrency": 8})  # needs 19.8 GB
+    )
+    assert fits is False
+    assert any("memory" in r.lower() for r in reasons)
+
+
+def test_require_benchmark_rejects_spec_only_passport():
+    env = envelope(extra={"require_benchmark": True})
+    # Fake passport: huge spec bandwidth but no measured benchmark.
+    fake = nvidia_passport(bandwidth_gbps_spec=10000.0)
+    fits, reasons = fits_envelope(fake, env)
+    assert fits is False
+    assert any("no measured benchmark" in r for r in reasons)
+    assert match_score(fake, env) == 0.0
+
+
+@pytest.mark.parametrize(
+    "bad_benchmark", [None, 0, 0.0, -5.0, float("nan"), float("inf"), "fast"]
+)
+def test_require_benchmark_rejects_non_finite_or_non_positive(bad_benchmark):
+    env = envelope(extra={"require_benchmark": True})
+    passport = nvidia_passport(benchmark_tok_s=bad_benchmark)
+    fits, reasons = fits_envelope(passport, env)
+    assert fits is False
+    assert any("no measured benchmark" in r for r in reasons)
+
+
+def test_require_benchmark_accepts_measured_passport():
+    env = envelope(extra={"require_benchmark": True})
+    passport = nvidia_passport(benchmark_tok_s=250.0)
+    fits, reasons = fits_envelope(passport, env)
+    assert fits is True
+    assert reasons == []
+    assert match_score(passport, env) > 0.0
+    # Without require_benchmark, a spec-only passport still fits.
+    fits, _ = fits_envelope(nvidia_passport(), envelope())
+    assert fits is True
+
+
+def test_benchmark_passport_outscores_spec_only_at_same_bandwidth():
+    env = envelope()  # needed 16.3; memory == needed -> headroom 0
+    measured = nvidia_passport(
+        memory_gb=16.3, bandwidth_gbps_spec=1000.0, benchmark_tok_s=1000.0
+    )
+    spec_only = nvidia_passport(
+        memory_gb=16.3, bandwidth_gbps_spec=1000.0, benchmark_tok_s=None
+    )
+    # Measured: 1000 at face value. Spec-only: 1000 * 0.5 discount.
+    assert match_score(measured, env) == pytest.approx(1000.0)
+    assert match_score(spec_only, env) == pytest.approx(500.0)
+    assert match_score(measured, env) > match_score(spec_only, env)
+
+
+def test_match_score_price_reduces_score():
+    env = envelope()
+    passport = nvidia_passport(memory_gb=16.3, bandwidth_gbps_spec=1000.0)
+    base = match_score(passport, env)
+    assert base == pytest.approx(500.0)
+    # Divided by (1 + price).
+    assert match_score(passport, env, price_credits=1.0) == pytest.approx(base / 2)
+    assert match_score(passport, env, price_credits=9.0) == pytest.approx(base / 10)
+    # Zero / negative prices do not change the score.
+    assert match_score(passport, env, price_credits=0.0) == pytest.approx(base)
+    assert match_score(passport, env, price_credits=-3.0) == pytest.approx(base)
+    # Price never rescues a non-fitting passport.
+    assert (
+        match_score(
+            apple_passport(), envelope(runtime_needs=["cuda"]), price_credits=1.0
+        )
+        == 0.0
+    )
+
+
+def test_match_score_target_class_bonus():
+    env = envelope()
+    passport = nvidia_passport(memory_gb=16.3, bandwidth_gbps_spec=1000.0)
+    base = match_score(passport, env)
+    # Matching target class: x1.5 affinity bonus.
+    assert (
+        match_score(passport, env, target_class="nvidia-cuda")
+        == pytest.approx(base * 1.5)
+    )
+    # Non-matching target class: no bonus.
+    assert (
+        match_score(passport, env, target_class="apple-silicon-unified")
+        == pytest.approx(base)
+    )
+    # The envelope's target_class is used when no argument is passed.
+    env_targeted = envelope(target_class="nvidia-cuda")
+    assert match_score(passport, env_targeted) == pytest.approx(base * 1.5)
+    # Price and target bonus compose: (base / (1+price)) * 1.5.
+    assert (
+        match_score(
+            passport, env, price_credits=9.0, target_class="nvidia-cuda"
+        )
+        == pytest.approx(base / 10 * 1.5)
+    )
 
 
 # --- ClaimLedger ------------------------------------------------------------
@@ -538,3 +652,39 @@ def test_real_identity_when_available(tmp_path, monkeypatch):
     assert rec["lab_id"] == identity.lab_id
     assert ledger.verify_chain() is True
     assert set(ledger.active_claims(now=1100.0)) == {"task-real"}
+
+
+def test_claim_lease_none_and_bad_values_rejected(tmp_path):
+    ledger = make_ledger(tmp_path)
+    alice = FakeIdentity("lab-a")
+    with pytest.raises(ValueError):
+        ledger.claim("task-1", alice, lease_s=None, now=1000.0)
+    with pytest.raises(ValueError):
+        ledger.claim("task-1", alice, lease_s=float("inf"), now=1000.0)
+    with pytest.raises(ValueError):
+        ledger.claim("task-1", alice, lease_s=8 * 86400, now=1000.0)  # > 7 days
+    assert ledger.read_records() == []
+
+
+def test_claim_renewal_cap_and_release_reset(tmp_path):
+    ledger = make_ledger(tmp_path)
+    alice = FakeIdentity("lab-a")
+    for i in range(3):
+        ledger.claim("task-1", alice, lease_s=600, now=1000.0 + i * 100)
+    with pytest.raises(ValueError, match="renewal cap"):
+        ledger.claim("task-1", alice, lease_s=600, now=1400.0)
+    ledger.release("task-1", alice, now=1500.0)
+    rec = ledger.claim("task-1", alice, lease_s=600, now=1600.0)  # reset works
+    assert rec["lab_id"] == alice.lab_id
+
+
+def test_claim_deposit_recorded_and_validated(tmp_path):
+    ledger = make_ledger(tmp_path)
+    alice = FakeIdentity("lab-a")
+    rec = ledger.claim("task-1", alice, lease_s=600, now=1000.0, deposit_credits=25.0)
+    assert rec["deposit_credits"] == 25.0
+    assert ledger.verify_chain() is True
+    with pytest.raises(ValueError):
+        ledger.claim("task-2", alice, lease_s=600, now=1000.0, deposit_credits=-1.0)
+    with pytest.raises(ValueError):
+        ledger.claim("task-2", alice, lease_s=600, now=1000.0, deposit_credits=float("nan"))

@@ -425,10 +425,17 @@ def make_task_envelope(
     context_tokens: int = 4096,
     min_memory_gb: float | None = None,
     min_bandwidth_gbps: float | None = None,
+    target_class: str | None = None,
     runtime_needs: list[str] | None = None,
     extra: dict | None = None,
 ) -> dict:
-    """Build an ``agentlab-task/1`` task envelope dict."""
+    """Build an ``agentlab-task/1`` task envelope dict.
+
+    ``target_class`` (default ``None``, for backwards compatibility)
+    names the preferred hardware class for the task (e.g.
+    ``"nvidia-cuda"``); coordination may use it as a match-score
+    affinity signal.
+    """
     if metric_direction not in ("maximize", "minimize"):
         raise ValueError(
             "metric_direction must be 'maximize' or 'minimize', "
@@ -445,6 +452,7 @@ def make_task_envelope(
         "context_tokens": context_tokens,
         "min_memory_gb": min_memory_gb,
         "min_bandwidth_gbps": min_bandwidth_gbps,
+        "target_class": target_class,
         "runtime_needs": list(runtime_needs) if runtime_needs else [],
         "extra": dict(extra) if extra else {},
     }
@@ -519,6 +527,17 @@ def make_export_manifest(
         raise ValueError("quantization must be non-empty (e.g. 'bf16', 'fp8', 'Q4_K_M')")
     if not master_hash or not target_passport_slug:
         raise ValueError("master_hash and target_passport_slug are required")
+    # Export gate: an export without a target-class eval is a claim,
+    # not a result, so both eval fields are required (not None).
+    if (
+        eval_metric_name is None
+        or (isinstance(eval_metric_name, str) and not eval_metric_name.strip())
+        or eval_metric_value is None
+    ):
+        raise ValueError(
+            "eval_metric_name and eval_metric_value are required for "
+            "export (export gate: target-class eval is mandatory)"
+        )
     return {
         "schema": _EXPORT_SCHEMA,
         "master_hash": master_hash,
@@ -528,11 +547,7 @@ def make_export_manifest(
         "quantization": quantization,
         "dtype": dtype,
         "source_lab_id": source_lab_id,
-        "eval_metric": (
-            {"name": eval_metric_name, "value": eval_metric_value}
-            if eval_metric_name is not None
-            else None
-        ),
+        "eval_metric": {"name": eval_metric_name, "value": eval_metric_value},
         "extra": dict(extra) if extra else {},
         "created_at": now_iso(),
     }
