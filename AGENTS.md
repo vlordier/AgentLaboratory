@@ -66,3 +66,9 @@ Rules:
   (`docs/DISTRIBUTED.md`): prefer signed, content-addressed artifacts
   over in-memory shared state, pickles, or CWD-relative files; new code
   should be stage-decoupled so any node can run any stage.
+- The design is hardware-centered (`docs/HARDWARE.md`): run
+  `uv run python3 scripts/hardware_probe.py` to get this machine's
+  passport (reference machine: Apple M4 Pro 48 GB unified memory —
+  Metal/MLX/llama.cpp, no CUDA). Profiles live in `hardware/`; never
+  assume CUDA, FP8 tensor cores, or discrete VRAM unless the passport
+  proves it (e.g. A100/SM80 has no FP8 tensor cores).

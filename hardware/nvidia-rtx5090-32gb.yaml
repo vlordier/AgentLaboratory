@@ -1,0 +1,29 @@
+# Hardware profile — consumer Blackwell single-GPU node.
+# Specs are public figures (approx.); a real node should publish a
+# measured passport via scripts/hardware_probe.py instead of this file.
+device: NVIDIA GeForce RTX 5090
+vendor: nvidia
+class: nvidia-cuda
+compute_capability: "12.0 (Blackwell)"
+memory_gb: 32
+memory_kind: GDDR7 (discrete VRAM, PCIe-attached)
+bandwidth_gbps_approx: 1792
+interconnect: PCIe 5.0 x16 (no NVLink on consumer cards)
+
+# OLMoE sizing: FP8 weights ~6.9 GB leaves ~24 GB for KV cache
+# (64 KiB/token FP8 KV) + CUDA graphs + activations — at the model's
+# 4096-token context this is effectively "batch/compute-bound, not
+# memory-bound". BF16 (13.8 GB) also fits with room to spare.
+olmoe:
+  recommended_runtime: vLLM (first choice) or SGLang
+  serve_scripts: [scripts/serve_olmoe_vllm.sh, scripts/serve_olmoe_sglang.sh]
+  env:
+    OLMOE_BASE_URL: http://localhost:8000/v1
+    OLMOE_MODEL: allenai/OLMoE-1B-7B-0125-Instruct
+  precision: FP8 blockwise (W8A8, SM120 tensor cores) or BF16 for max quality
+  kv_cache: fp8 (--kv-cache-dtype fp8)
+
+# Tricks that pay here: fused grouped-MoE kernels (--moe-backend auto),
+# prefix caching, n-gram speculative decoding, CUDA graphs via vLLM V1.
+# Not applicable: expert parallelism / DeepEP / EPLB (single GPU, no NVLink).
+not_for: multi-GPU expert-parallel serving (no NVLink fabric)

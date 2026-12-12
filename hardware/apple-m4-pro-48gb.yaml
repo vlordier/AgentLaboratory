@@ -1,0 +1,38 @@
+# Hardware profile — the reference development machine for this fork.
+# Field values probed by scripts/hardware_probe.py (see hardware_probe output);
+# bandwidth is the public Apple spec for M4 Pro, not a local measurement.
+device: Apple M4 Pro
+vendor: apple
+class: apple-silicon-unified
+memory_gb: 48
+memory_kind: unified (one pool shared by CPU cores, GPU and system)
+bandwidth_gbps_approx: 273        # public spec; replace with signed benchmark
+cpu_cores: { performance: 10, efficiency: 4 }
+gpu: integrated Apple GPU (Metal / MLX path; no CUDA)
+interconnect: on-package unified memory — there is no PCIe copy penalty
+
+# OLMoE-1B-7B-0125-Instruct sizing on this device (docs/OLMOE.md):
+#   BF16 weights 13.8 GB | FP8 ~6.9 GB | GGUF Q4_K_M ~4.3 GB
+#   KV cache 128 KiB/token (BF16) or 64 KiB/token (FP8-like quants)
+# Unified memory is the MoE superpower here: all 64 experts/layer stay
+# resident in the same pool the GPU reads — no CPU-offload tiering tax
+# that discrete GPUs pay. The binding constraint is bandwidth
+# (~273 GB/s), so precision choice is a bandwidth choice:
+olmoe:
+  recommended_runtime: llama.cpp (Metal) or MLX
+  serve_script: scripts/serve_olmoe_llamacpp.sh
+  env:
+    OLMOE_BASE_URL: http://localhost:8080/v1
+    OLMOE_MODEL: allenai/OLMoE-1B-7B-0125-Instruct
+  precision_ladder:
+    - { quant: Q8_0/BF16-equiv, weights_gb: 13.8, note: "best quality, slowest tokens — bandwidth-bound decode" }
+    - { quant: Q6_K,            weights_gb: 5.8,  note: "sweet spot on 48GB unified" }
+    - { quant: Q4_K_M,          weights_gb: 4.3,  note: "fastest, leaves ~43GB for KV/apps/other agents" }
+  concurrency: small (few sequences) — favour latency over batch throughput
+
+# Hardware-specific tricks that apply here (docs/HARDWARE.md):
+# - n-gram/prompt-lookup speculative decoding (free, code-friendly)
+# - keep the system prompt byte-stable for prefix reuse across agent steps
+# - run several stage workers (planning/review on CPU-friendly prompts)
+#   alongside one inference server; unified RAM makes co-residency cheap
+not_for: CUDA-only runtimes (vLLM/SGLang/DeepEP/expert parallelism)

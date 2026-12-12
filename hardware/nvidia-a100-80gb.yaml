@@ -1,0 +1,25 @@
+# Hardware profile — A100 80GB: same Ampere compute as the 40GB card,
+# double the HBM. The extra memory buys KV cache, replicas, and
+# multi-model co-residency — not faster math.
+device: NVIDIA A100-SXM4-80GB
+vendor: nvidia
+class: nvidia-cuda
+compute_capability: "8.0 (Ampere)"
+memory_gb: 80
+memory_kind: HBM2e (discrete VRAM)
+bandwidth_gbps_approx: 1935
+interconnect: NVLink 3.0 in multi-GPU nodes
+
+# OLMoE sizing: BF16 weights 13.8 GB → ~65 GB pool for KV + activations.
+# Practical plays: (a) one replica serving many concurrent sequences,
+# (b) two+ replicas (BF16 + FP8-style quant) for A/B replication runs,
+# (c) this card as the *replication verifier* for results produced on
+# different hardware classes (docs/DISTRIBUTED.md §verification).
+olmoe:
+  recommended_runtime: vLLM or SGLang
+  serve_scripts: [scripts/serve_olmoe_vllm.sh, scripts/serve_olmoe_sglang.sh]
+  env:
+    OLMOE_BASE_URL: http://localhost:8000/v1
+    OLMOE_MODEL: allenai/OLMoE-1B-7B-0125-Instruct
+  precision: "bf16 or INT4/INT8 weight-only (Ampere: no FP8 tensor cores)"
+not_for: FP8 W8A8 / DeepGEMM (needs SM89+ / SM90+)

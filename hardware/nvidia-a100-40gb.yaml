@@ -1,0 +1,31 @@
+# Hardware profile — datacenter Ampere GPU (single card of a DGX-era node).
+# Public spec figures (approx.); real nodes publish measured passports.
+device: NVIDIA A100-SXM4-40GB
+vendor: nvidia
+class: nvidia-cuda
+compute_capability: "8.0 (Ampere)"
+memory_gb: 40
+memory_kind: HBM2e (discrete VRAM)
+bandwidth_gbps_approx: 1555
+interconnect: NVLink 3.0 (up to 600 GB/s) when in multi-GPU nodes; PCIe/NVSwitch fabrics vary
+
+# OLMoE sizing: BF16 weights 13.8 GB fit comfortably; ~25 GB remains for
+# KV cache (128 KiB/token BF16, 64 KiB FP8-style) + graphs. The 80GB
+# sibling (hardware/nvidia-a100-80gb.yaml) doubles the KV/replica room
+# at identical compute.
+# Ampere caveat: NO FP8 tensor cores (that arrives at SM89/SM90).
+# Use BF16 compute with INT8/INT4 weight-only quantisation (Marlin/AWQ
+# kernels in vLLM) or plain BF16 — do not plan on FP8 W8A8 speedups here.
+olmoe:
+  recommended_runtime: vLLM (bf16 or Marlin INT4/INT8) or SGLang
+  serve_scripts: [scripts/serve_olmoe_vllm.sh, scripts/serve_olmoe_sglang.sh]
+  env:
+    OLMOE_BASE_URL: http://localhost:8000/v1
+    OLMOE_MODEL: allenai/OLMoE-1B-7B-0125-Instruct
+  precision: bf16 (quality) or INT4/INT8 weight-only (throughput/memory)
+  kv_cache: bf16 default; fp8 KV storage is supported but compute stays bf16
+
+# Multi-GPU A100 nodes are where expert parallelism starts to make sense
+# (EP over NVLink), with EPLB rebalancing — point the node passport's
+# interconnect/topology at the actual fabric before enabling it.
+not_for: FP8 W8A8 / DeepGEMM (needs SM89+ / SM90+ respectively)
