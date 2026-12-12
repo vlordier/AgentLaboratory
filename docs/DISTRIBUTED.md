@@ -88,6 +88,59 @@ data confidentiality for unpublished hypotheses (TEE/confidential-compute
 offerings exist, e.g. Targon's TDX VMs — commit–reveal in §1 remains the
 cheaper default), and supply spikes exactly when everyone wants GPUs.
 
+### Distributed storage — the third leg (and the rest of the stack)
+
+Git (previous section) is half a storage system: perfect for versioned
+manifests, code, papers-as-source, and anything text-sized; wrong for
+checkpoints, datasets, model weights, logs, and figures at scale (repo
+bloat, slow clones, no erasure coding). So payloads live in
+**content-addressed storage**, referenced by the same `sha256`/CID that
+the git-committed manifest (§1) already names. The manifest is the
+contract; the backend is swappable.
+
+| Backend | Character | Use here |
+|---|---|---|
+| **IPFS** (`ipfs/kubo`, mature, very active) | Content-addressed blocks, libp2p discovery/retrieval, HTTP gateways. No persistence guarantee — unpinned content can vanish. | **Default payload tier**, with explicit pinning policy: the producing lab pins, plus ≥2 peer labs pin anything marked `replicated`. Retrieval by CID from any pinning peer or gateway — backend-agnostic because the manifest only stores the hash. |
+| **Arweave** | Pay-once permanent storage (endowment model), higher upfront cost/byte. | Permanence-critical small payloads: published papers, release manifests, the canonical copy of a winning candidate. |
+| **Filecoin** (Lotus) | Market-based storage deals with cryptographic proof of replication/retrieval over time. | Large payloads needing *provable* long-term retention (datasets, corpora) where a deal market beats hoping someone pins. |
+| **Storj (S3-compatible)** | Erasure-coded object storage over an operator/dealer network; plain S3 API. | Boring-durable tier: labs that want S3 semantics (`boto3`, rclone) without running IPFS. Also the easiest “second mirror” for an IPFS-pinned corpus. |
+| **git-annex / plain mirrors** | Git-tracked pointers to external remotes (SSH/S3/WebDAV…), annex replicates among remotes the lab controls. | Transitional/lab-internal tier; good Phase 0–1 bridge before IPFS pinning exists. |
+
+Rules that make any of this work:
+
+- **Hash in the manifest, bytes elsewhere.** Artifacts never embed large
+  payloads in git; the manifest carries CID/SHA-256 + size + licence, and
+  *any* backend serving matching bytes is a correct source (verified by
+  hash on fetch — a lying mirror is detectable, not just inconvenient).
+- **Pinning is a signed act.** A pin is a small signed record
+  (“lab X pins CID Y until T”) — pinning policy becomes auditable
+  reputation data, and replication factor k is a property of the artifact,
+  not of whichever server happened to host it.
+- **Encrypt before pinning private payloads.** Public artifacts are plain;
+  unpublished ones are client-side encrypted to the intended labs' keys
+  (capability tokens — UCAN-style — for time/box-scoped grants), then the
+  *ciphertext* is what gets pinned/replicated. Storage nodes never need keys.
+- **Retrieval ≠ trust.** Fetch from the fastest source (peer, gateway,
+  marketplace cache), verify locally by hash, always.
+
+#### The full remaining stack (checklist)
+
+Compute (§decentralised compute) + git (§decentralised git) + storage
+(above) are three legs; a working network also needs:
+
+| Layer | Choice in this design | Status |
+|---|---|---|
+| Identity | Ed25519 lab keys (Radicle-style IDs / `did:key`), signed artifacts everywhere | designed (§1) |
+| Discovery + pubsub | libp2p gossipsub topics per research question; DHT/seed-assisted peer discovery; iroh for direct transfers | designed (§1, git section) |
+| Coordination | Work-stealing task claims with leases; node-side hardware matching (`HARDWARE.md`) | designed (§1) |
+| Execution | Pinned OCI containers, scrubbed env, resource limits from the task envelope | partly built (`tools.execute_code` hardening) |
+| Verification + reputation | ≥2-node replication, disputes, signed contribution receipts, review sortition | designed (§1, compute section) |
+| Indexing/search | **Local** indexes per node (embeddings over held artifacts, AgentRxiv-style semantic search), federated queries fan out to topic peers and merge results — no central index to corrupt or capture | to build (Phase 2) |
+| Schema governance | Artifact schemas versioned in git (`agentlab-hardware-passport/1` is the pattern); changes are PRs with migration notes, labs pin the schema versions they speak | designed, mechanical |
+| Key custody | Lab keys are the crown jewels: hardware-backed keys where available, encrypted backups, rotation/revocation records as signed artifacts | to build (Phase 2) — do not improvise |
+| Client/UX | `agentlab node` daemon + CLI as the front door; a lab with only a laptop (M4 profile) must be able to join, contribute, and verify without running infrastructure | to build (Phase 2) |
+| Governance/disputes | Fork rights are the ultimate appeal; replication disputes resolved by attaching both logs + a third tie-break run — no global court | designed (§1) |
+
 ## 2. Collaboration at every stage
 
 | Stage (current code) | Collaborative mechanism | Decentralised mechanism |
