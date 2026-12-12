@@ -165,7 +165,18 @@ which is the regulation doing its job.
   sortition; credits buy FLOPs/tokens. Keeping the two ledgers separate
   stops money from buying scientific standing.
 
-## 4. Build order from here
+## 4. Privacy & cross-hardware portability
+
+Training on one set of hardware and inferring on another, serving
+others, and keeping prompts/data/deltas private are specified in
+[`PRIVACY.md`](PRIVACY.md): data-class tiers (local → LAN → trusted peers →
+attested TEE → public), sealed artifacts + DP helpers (`privacy.py`),
+secure aggregation / DP-SGD / split-learning options for DiLoCo deltas,
+and the master-checkpoint → per-target export pipeline
+(`artifacts.make_export_manifest`, one signed export + target-class
+eval per hardware class).
+
+## 5. Build order from here
 
 1. **Inference earning via spot-checks** — canary suite over OpenAI-compat
    backends (known-answer prompts per passport class); wire minting into

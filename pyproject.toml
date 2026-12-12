@@ -86,6 +86,7 @@ py-modules = [
     "mlesolver",
     "node",
     "papersolver",
+    "privacy",
     "reputation",
     "sandbox",
     "searchindex",

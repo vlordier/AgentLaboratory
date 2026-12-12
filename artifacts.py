@@ -34,6 +34,7 @@ __all__ = [
     "ArtifactStore",
     "make_task_envelope",
     "make_experiment_run",
+    "make_export_manifest",
     "now_iso",
 ]
 
@@ -333,6 +334,59 @@ def make_experiment_run(
         "passport_slug": passport_slug,
         "log_hash": log_hash,
         "commit": commit,
+        "extra": dict(extra) if extra else {},
+        "created_at": now_iso(),
+    }
+
+
+_EXPORT_SCHEMA = "agentlab-export/1"
+_EXPORT_FORMATS = {"safetensors", "gguf", "mlx", "onnx", "awq", "gptq"}
+
+
+def make_export_manifest(
+    *,
+    master_hash: str,
+    target_passport_slug: str,
+    target_class: str,
+    format: str,
+    quantization: str,
+    dtype: str,
+    source_lab_id: str,
+    eval_metric_name: str | None = None,
+    eval_metric_value: float | None = None,
+    extra: dict | None = None,
+) -> dict:
+    """Build an ``agentlab-export/1`` cross-hardware export record.
+
+    One trained master checkpoint (safetensors, hardware-neutral) is
+    exported per target hardware class: e.g. GGUF-Q6 for Apple Silicon,
+    FP8 for RTX 5090/Hopper, BF16/INT-Marlin for A100. The eval fields
+    record the metric measured *on the target class* (replicated per
+    DISTRIBUTED.md) — an export without target-class eval is a claim,
+    not a result. See docs/PRIVACY.md §cross-hardware pipeline.
+    """
+    if format not in _EXPORT_FORMATS:
+        raise ValueError(
+            f"format must be one of {sorted(_EXPORT_FORMATS)}, got {format!r}"
+        )
+    if not quantization:
+        raise ValueError("quantization must be non-empty (e.g. 'bf16', 'fp8', 'Q4_K_M')")
+    if not master_hash or not target_passport_slug:
+        raise ValueError("master_hash and target_passport_slug are required")
+    return {
+        "schema": _EXPORT_SCHEMA,
+        "master_hash": master_hash,
+        "target_passport_slug": target_passport_slug,
+        "target_class": target_class,
+        "format": format,
+        "quantization": quantization,
+        "dtype": dtype,
+        "source_lab_id": source_lab_id,
+        "eval_metric": (
+            {"name": eval_metric_name, "value": eval_metric_value}
+            if eval_metric_name is not None
+            else None
+        ),
         "extra": dict(extra) if extra else {},
         "created_at": now_iso(),
     }

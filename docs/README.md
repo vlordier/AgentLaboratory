@@ -12,6 +12,7 @@
 | [DISTRIBUTED.md](DISTRIBUTED.md) | Decentralised/collaborative target architecture: artifacts, stages, researched git/compute/storage options, remaining-stack checklist, roadmap |
 | [DISTRIBUTED_COMPUTE.md](DISTRIBUTED_COMPUTE.md) | Distributed training (DiLoCo/Hivemind/Petals/Gensyn/Prime Intellect), three inference modes, and the credit market specification |
 | [GOVERNANCE.md](GOVERNANCE.md) | Fork rights, schema versioning, disputes, key revocation, licences |
+| [PRIVACY.md](PRIVACY.md) | Threat model, data classes, sealed artifacts, private training (secure agg/DP/split/TEE), inference privacy ladder, serving others, cross-hardware train→export→infer pipeline |
 
 Reading order for the decentralised system: `HARDWARE.md` → `DISTRIBUTED.md`
 → `DISTRIBUTED_COMPUTE.md` → `GOVERNANCE.md`, with `AUTORESEARCH.md` for the
@@ -29,6 +30,7 @@ experiment loop and `OLMOE.md` for the local inference backend.
 | `reputation.py` | Replication comparison; signed receipts | `compare_runs`, `ReceiptLedger.issue_for_comparison/reputation` |
 | `searchindex.py` | Local BM25 index; federated merge | `LocalIndex.search`, `federated_search` |
 | `credits.py` | Compute-credit ledger (early/market multipliers) | `CreditLedger.issue_earn/issue_spend/balance` |
+| `privacy.py` | Sealed artifacts, DP noise, prompt redaction | `seal/open_envelope`, `add_gaussian_noise`, `redact_secrets` |
 | `node.py` | `agentlab node` CLI | `init`, `doctor`, `passport`, `status` |
 | `scripts/hardware_probe.py` | Machine passport prober | `build_passport`, `--slug` |
 

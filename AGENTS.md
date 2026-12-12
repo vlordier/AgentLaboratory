@@ -68,7 +68,11 @@ Rules:
   init/doctor/passport/status CLI), `credits.py` (compute-credit
   ledger: early-provider epoch multiplier + bounded market
   multiplier; design in `docs/DISTRIBUTED_COMPUTE.md` incl.
-  distributed training/inference survey). Governance:
+  distributed training/inference survey), `privacy.py` (sealed
+  artifacts to X25519 lab keys bound to Ed25519 identity, DP-noise
+  helpers, prompt redaction; spec in `docs/PRIVACY.md` — data-class
+  tiers: local → LAN → trusted peers → attested TEE → public, with
+  client-side redaction before any remote tier). Governance:
   `docs/GOVERNANCE.md`.
 - Autonomous experiment loops follow the autoresearch concept
   (`docs/AUTORESEARCH.md`, template in `autoresearch/program.md`): one
