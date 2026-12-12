@@ -33,6 +33,28 @@ Three principles:
 | **Commit–reveal priority** | A lab can publish `sha256(hypothesis ‖ plan ‖ secret)` long before revealing content — proving priority/timestamp without scooping. Reveal later opens a normal artifact linked to the commitment. | Collaboration without fear: contribute early, disclose when ready. |
 | **Capability routing (hardware-centered)** | Nodes publish a **hardware passport** (`scripts/hardware_probe.py`, profiles in `hardware/`): silicon, memory/bandwidth, interconnect, runtime, precision options, measured benchmarks. Tasks carry a resource envelope (weights+KV footprint, bandwidth/latency class, runtime needs — `docs/HARDWARE.md`); nodes node-side-filter to tasks that fit their silicon and rank by predicted tok/s and tok/s/W. Bulk stages prefer local/cheap backends, planning/review any signed backend. | Heterogeneous scale: a Mac M4 Pro on unified memory contributes real inference/code-iteration work, a 5090 contributes FP8 throughput, an A100 node contributes BF16/replication capacity. Hardware claims are verified by replication canaries; leaderboards are per hardware class. |
 
+### Decentralised git — researched options (Dec 2026)
+
+Git itself needs no hosting decentralisation (every clone is a full repo);
+what varies is the *hosting/discovery/review* layer on top. Options found,
+by maturity:
+
+| Option | What it is | Maturity / fit for AgentLab |
+|---|---|---|
+| **Radicle** ([radicle.dev](https://radicle.dev), `radicle-dev/heartwood`) | Peer-to-peer code collaboration on git: `rad` CLI + node daemon, repos are `rad:z3…` IDs, issues/patches carried as git refs, replicated peer-to-peer, no central operator. Linux/macOS/BSD, actively released (1.10.x in 2026). | **Best Phase-2 fit.** Patches map 1:1 onto plan proposals / paper revisions; issues onto review threads. Seed nodes still help discovery, but content is peer-replicated. |
+| **freenet-git** (`freenet/freenet-git`) | Real `git clone/push/fetch` through a git remote helper onto Freenet contracts — hosting layer on the Freenet network, live clonable demos (`git clone freenet::…`). | Genuinely serverless hosting, but early (0.1.x, needs a local Freenet node; snapshot vs history mirror modes). Watch/pilot, don't depend yet. |
+| **git-remote-iroh** (`magik6k/git-remote-iroh`) | Direct peer-to-peer push/clone: git's smart protocol tunnelled over iroh QUIC with NAT hole-punching + relay fallback, end-to-end encrypted. | Not a forge — no hosting/discovery/persistence. Ideal for one-off transfers, e.g. pushing an `ExperimentRun` bundle straight to its replication node. |
+| **Twigpine Node** (`Twigpine/node`) | Self-hostable nodes: DID/Ed25519 identity, RFC 9421 signed writes, libp2p gossip replication, git smart-HTTP, MCP server + CLI aimed at AI agents. | Agent-native federation of *servers* (each node runs Postgres etc.) — more operator burden than Radicle, but the MCP/agent workflow angle is directly relevant. Watchlist. |
+| **Gitopia** | Cosmos-chain-based decentralised hosting (git3 protocol family). | Chain/governance overhead for research artifacts; small ecosystem. Not recommended as default. |
+| **Forgejo federation** | ActivityPub federation between Forgejo instances (Codeberg et al.). | Federated servers, not serverless; federation has been in long-running development. Fine as a *mirror* tier (any instance can mirror a repo), not the substrate. |
+| **DIY (current Tier 1)** | Plain git remotes + large payloads via IPFS/git-annex-style content storage. | Works today with zero new dependencies; this is how this very repo was forked. Discovery/review remain manual (PRs on a mirror). |
+
+Recommended adoption path: **Phase 1 DIY git federation → Phase 2 pilot
+Radicle** for artifact repositories (plans as patches, reviews as issues)
+**plus git-remote-iroh** for direct run-bundle transfer to replicators;
+re-evaluate freenet-git/Twigpine at Phase 3. None of this changes the
+artifact schemas in §1 — transport is swappable underneath them.
+
 ## 2. Collaboration at every stage
 
 | Stage (current code) | Collaborative mechanism | Decentralised mechanism |
