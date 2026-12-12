@@ -74,22 +74,50 @@ a market mechanism regulates the exchange.* Implemented in
 same pattern as `reputation.ReceiptLedger`; syncs like the announcement
 log; checkpoint roots anchor into git/Radicle commits. No blockchain.)
 
-### 3.1 Earning — only for verified work
+### 3.1 Earning — only for verified work (quorum issuance)
 
-Credits mint **only** against verification, never for self-reported effort:
+Credits mint **only** against verification, never for self-reported effort.
+Target issuance design (the protocol the parallel `credits.py` work
+implements; where a piece has not landed in-tree yet it is specified
+here, not claimed as running):
+
+- **Quorum issuance, not a single verifier.** An earn needs ≥2 distinct
+  verifiers — an issuer plus cosigners — every one of them ≠ the subject
+  (the lab being credited). A colluding pair can no longer mint alone
+  by choosing every money-creating input, because each additional
+  verifier is a distinct signed attestation that can be audited and
+  slashed (see §3.9 on blind cosigning).
+- **Artifact-bound, single-use references.** `reference` is a 64-hex
+  content hash of the verification artifact (run hash / receipt / canary
+  id), consumed exactly once: replay keeps a nullifier set, so the same
+  artifact cannot mint twice.
+- **Amount caps per work kind.** Each work kind (inference tokens,
+  training/labour seconds, capacity-hours) has a protocol-constant cap
+  on the mintable amount per earn; replay enforces the cap even if an
+  issuer asserts more.
+- **Hardware factor from a signed class table.** `hardware_factor` is
+  looked up from a signed per-class benchmark table (passport bandwidth
+  ÷ reference 273 GB/s M4-Pro for capacity-time), not an issuer-supplied
+  number. Token work carries factor **1.0** by design — faster hardware
+  wins by *volume per hour*, not a per-token windfall.
+- **Timestamp validity window.** `ts` is accepted only inside a window
+  against genesis/checkpoint time (§3.7, §3.9), so backdating to genesis
+  cannot lock in an epoch multiplier or win replay ordering.
+
+Verification evidence per work kind:
 
 - inference tokens: spot-checks (canary prompts with known answers) +
   replication sampling — a node claiming tokens it didn't produce fails
   canaries and loses claim priority;
 - training/experiment seconds: the replicated `ExperimentRun` + receipt
   (`reputation.py`) a node already produces in the autoresearch loop;
-- capacity provision: passport canary benchmarks, re-run periodically.
+- capacity provision: passport canary benchmarks, re-run periodically
+  (canary benchmarks are designed-not-built — passport fields such as
+  `benchmark_tok_s` are self-attested until canary-verified; see
+  `scripts/hardware_probe.py`).
 
 Reference units (before multipliers): 1 credit-base per 1k tokens
 (inference/training) or per hour (capacity-time × hardware factor).
-`hardware_factor` (≈ passport bandwidth ÷ reference 273 GB/s M4-Pro)
-applies to capacity-time; token work deliberately earns per-token flat —
-faster hardware wins by *volume per hour*, not a per-token windfall.
 
 ### 3.2 Early-provider premium (the “earlier = more” rule)
 
@@ -106,6 +134,17 @@ passport + reputation tenure*, capped by replication-verified volume, so
 spinning up fake early identities to farm the multiplier fails the
 verification in §3.1.
 
+Honesty note (from `MARKET_REVIEW.md`): read literally on a calendar,
+a 2024 genesis makes the premium already ~1.04× by late 2026 — the
+"early" window would be mostly spent before most labs arrive. The
+target reframing is that the premium decays with **network age in
+checkpoint time** (age measured against the ledger's checkpoint clock,
+not wall-clock backdating), and `{A=2, τ=180d, genesis}` above are a
+**protocol-constant set**, not laws of nature: they are governance-set
+constants, and changing them is a schema/param-epoch migration with
+grandfathering — never a silent edit to module globals replayed over
+all history.
+
 ### 3.3 Market regulation (bounded, counter-cyclical)
 
 ```
@@ -117,12 +156,30 @@ market_multiplier(u) = clamp(0.5 + 1.5·u, 0.5, 2.0)   u = queue utilisation ∈
 - Network idle (u→0): mint cools to 0.5×; nobody farms credits into a void.
 - Bounds are protocol constants, versioned like schemas — a lab pinning
   `agentlab-credit/1` knows the regulation knobs never move silently.
+- **Utilisation is protocol-measured, not issuer-asserted** (target
+  design): `u` comes from a protocol queue oracle over the signed
+  claim/queue ledger, not a number the minting verifier supplies. An
+  issuer who can simply assert `u=1.0` controls the mint rate; under
+  the oracle, hot/cold readings are derived from the same replicated
+  queue evidence every lab can recompute.
 
-Plus two flow controls: a **protocol fee** (default 1% of spends-to-a-lab,
-to `lab:treasury`, funding verifiers/replicators) and optional **expiry**
-(earns older than `expiry_days` stop counting in balances — demurrage
-against dragon-hoarding; early premium comes from the multiplier, which
-is earned at mint time and doesn't need infinite shelf life).
+Plus two flow controls:
+
+- **Protocol fee — a replay constant, not a per-record choice.**
+  Replay applies a protocol-constant **100 bps (1%)** fee on
+  spends-to-a-lab, regardless of any `fee_bps` field recorded on the
+  spend; per-record fee fields are ignored by replay, so a crafted
+  `fee_bps=0` spend cannot route around the fee. The treasury is a
+  **threshold multisig of guardian labs** whose derived lab ids *are*
+  the treasury identity (fixing the unspendable `lab:treasury`
+  literal), and the fee budget (what the pool funds: verifier and
+  replicator payments) is published.
+- **Expiry in FIFO lots, default 365d.** Earns expire as FIFO lots
+  (oldest lots spent/expired first) with a default 365-day life —
+  demurrage against dragon-hoarding; the early premium comes from the
+  multiplier, which is earned at mint time and doesn't need infinite
+  shelf life. (The earlier non-FIFO expiry and far-future-`ts`
+  mass-expiry defects are recorded in `MARKET_REVIEW.md`.)
 
 ### 3.4 Spending & anti-gaming
 
@@ -163,9 +220,9 @@ there. Implemented in [`market.py`](../market.py); settlement always via
 
 | Resource | Mechanism | Why this one | Sacrifices |
 |---|---|---|---|
-| Tasks: experiment runs, replication jobs, eval/export jobs | **Sealed-bid procurement (Vickrey reverse) auction** — commit (hash of price+nonce), reveal, lowest eligible bid wins, pays second price capped at reserve | Dominant-strategy truthful for sellers (bid your true cost); sealed bids stop bid-shading/front-running; reserve = buyer's max | budget balance (buyer pays information rent = second price) |
-| Inference tokens (fungible flow) | **Periodic batch double auction**, uniform clearing price | Budget-balanced, fair (one price), handles many small buyers/sellers; batching also thins manipulation vs continuous trading | exact truthfulness (approx. under competition) |
-| Capacity in a hardware class (forward hours) | **Constant-product AMM per class** (`ClassPool`: credits ↔ class units) | Always liquid in thin early markets where an order book sits empty; price automatically rises with utilisation — the §3.3 regulation becomes a curve, not an admin knob | price precision (slippage); LPs carry inventory risk |
+| Tasks: experiment runs, replication jobs, eval/export jobs | **Sealed-bid procurement (Vickrey reverse) auction** — commit (hash of price+nonce), reveal, lowest eligible bid wins, pays second price capped at reserve. **Deposits enforced**: bids escrow a slashable deposit (recorded in-module with slashable lists); non-reveal or non-delivery slashes it, and settlement happens only via `settle_on_delivery` after a verified delivery receipt | Dominant-strategy truthful for sellers (bid your true cost); sealed bids stop bid-shading/front-running; reserve = buyer's max | budget balance (buyer pays information rent = second price) |
+| Inference tokens (fungible flow) | **Periodic batch double auction**, uniform clearing price — **signed, escrowed orders** with deadlines, **owner-level self-trade exclusion** (all of an owner's labs/orders, not just one key), and **min-lot price formation** (dust orders cannot pin the clearing price) | Budget-balanced, fair (one price), handles many small buyers/sellers; batching also thins manipulation vs continuous trading | exact truthfulness (approx. under competition) |
+| Capacity in a hardware class (forward hours) | **Constant-product AMM per class** (`ClassPool`: credits ↔ class units) with **`min_out` + deadline** on swaps and **LP shares** (transferable claims + withdrawal), so LPs — not nobody — carry inventory risk explicitly | Always liquid in thin early markets where an order book sits empty; price automatically rises with utilisation — the §3.3 regulation becomes a curve, not an admin knob | price precision (slippage); LPs carry inventory risk |
 | Storage pinning (GB-months × replication factor) | Procurement auction per epoch (bid: price/GB-month at replication k, diverse-provider constraint) | Verifiable delivery (hash checks on retrieval) + reputation makes defaulting expensive | — |
 | Bandwidth / transfer | Bundled into compute-task auctions (combinatorial XOR bids: train+transfer+eval as one package price) or AMM units | Bundling internalises the WAN cost into the bid instead of surprising the buyer | combinatorial winner determination is NP-hard in general — keep bundles small (≤3 components) and goods-divisible |
 | Verification & review labour | Procurement auctions paid from the treasury fee pool (§3.3) | Verification is a public good; funding it from the 1% fee aligns payer (network) with beneficiary (everyone) | treasury governance of fee rate |
@@ -176,20 +233,39 @@ Regulation shared by all venues:
 
 - **Sealed/commit–reveal bids** everywhere price is bid — no front-running
   of visible orders; reveals are hash-checked (`SealedBidAuction.reveal`).
-- **Per-class price bands**: an epoch's clearing/AMM price may move only
-  ±x% vs the class index (VWAP of recent trades) — circuit-breaker halts
-  the epoch for review instead of letting a whale (or a bug) set prices.
-- **No self-trades/wash trading** (enforced in matching and in
-  `credits.issue_spend`); collusion detection via bid-pattern audits on
-  the signed ledger (all bids are attributable artifacts).
+- **Per-class price bands — designed, not implemented.** Target: an
+  epoch's clearing/AMM price may move only ±x% vs the class index
+  (VWAP of recent trades) — circuit-breaker halts the epoch for review
+  instead of letting a whale (or a bug) set prices. Kept in this table
+  as *designed* honestly: no band enforcement runs today.
+- **Class price index — the linking mechanism (designed).** One
+  protocol class index (credits per class-unit, derived from the signed
+  benchmark class table and recent venue trades) is meant to link the
+  venues: task reserves, double-auction clearing and AMM seeding are
+  all initialised/banded against it. **Status: designed — venues are
+  currently independent** (task reserves are buyer-arbitrary, AMM
+  pools creator-seeded), and `1 credit ≈ 800 tokens` in §3.5 is an
+  asserted example rate, not a computed index value.
+- **Deposits, enforced and slashable.** Auction bids/orders escrow
+  deposits recorded in-module (with slashable lists); non-reveal and
+  non-delivery slash them. Deposit *records/enforcement* is in-module
+  target design; actual custody/slashing proceeds still depends on
+  staked lab identities landing beyond the module (residual, see
+  `MARKET_REVIEW.md` resolution round 2) — free throwaway identities
+  cannot be made stake-bearing by code alone.
+- **No self-trades/wash trading** (enforced in matching — now at owner
+  level for double auctions — and in `credits.issue_spend`); collusion
+  detection via bid-pattern audits on the signed ledger (all bids are
+  attributable artifacts).
 - **Treasury as market maker of last resort**: the fee pool (§3.3) buys
   idle capacity at the floor multiplier and sells scarce capacity at the
   cap — the same bounded counter-cyclical policy as §3.3, expressed as
   inventory instead of mint rates. The two dials are one policy.
 - **Settlement finality is scientific, not financial**: a won auction
-  pays on *verified delivery* (replication receipt / canary pass), so a
-  provider cannot win price and fail delivery without losing the
-  credits *and* reputation. Defaults are priced by the ledger.
+  pays only via `settle_on_delivery`, after a *verified delivery
+  receipt* (replication receipt / canary pass), so a provider cannot
+  win price and fail delivery without losing the escrowed deposit
+  *and* reputation. Defaults are priced by the ledger.
 
 ### 3.7 Distributed ledger: replication without a blockchain
 
@@ -216,7 +292,9 @@ becoming a token/chain (§3.8). The mechanism is implemented in
    A k-of-n distinct-cosigner checkpoint cannot be quietly rewritten;
    two roots signed by one lab at one height are a self-contained
    **equivocation proof** (`detect_equivocation`) feeding reputation
-   slashing (`GOVERNANCE.md`).
+   slashing (`GOVERNANCE.md`). Cosigning is verification, not blind
+   signing: a cosigner must first recompute/verify the root against
+   its *own* merged view before signing it (§3.9).
 4. **External anchoring (timestamping, optional).** A checkpoint root
    anchors into git (today: federation repo commit) or a public chain
    (tomorrow) via `make_anchor`. This buys public timestamp/existence
@@ -247,6 +325,31 @@ only who may checkpoint changes.
   great paper earns reputation (`reputation.py`), which gates review
   sortition; credits buy FLOPs/tokens. Keeping the two ledgers separate
   stops money from buying scientific standing.
+
+### 3.9 Ordering & finality: what "settled" means
+
+Deterministic merge-replay (§3.7) gives convergence, but recipients
+still need a protocol answer to *"when am I safe to deliver?"* Target
+rules:
+
+- **Finalized checkpoint sets define settlement-grade replay.** Only
+  entries included in a finalized checkpoint set (a checkpoint root
+  cosigned per §3.7) are settlement-grade; **pending spends outside
+  any finalized checkpoint are excluded** from settlement-grade replay
+  and carry no delivery guarantee yet. Providers deliver work against
+  finalized spends (or accept pre-finality exposure explicitly,
+  subject to per-lab exposure caps).
+- **`replay_now` windows.** Settlement replay is taken as of an
+  explicit `now`/checkpoint-time window, not "max `ts` in the set" —
+  so one far-future-dated earn cannot expire everyone else's lots or
+  reorder history (see `MARKET_REVIEW.md` M2/High). Ordering for
+  settlement follows checkpoint sequence, not claimant-asserted `ts`
+  (which is window-checked per §3.1).
+- **Cosigning requires verifying the root.** A cosigner signs a
+  checkpoint root only after verifying it against its own merged view
+  (same entry set ⇒ same root); blind cosigning of a handed-in root
+  is a protocol violation, not witnessing. This is what makes a
+  k-of-n checkpoint worth delivering against.
 
 ## 4. Privacy & cross-hardware portability
 

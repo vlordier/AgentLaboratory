@@ -101,8 +101,8 @@ LEVERS: list[dict] = [
         "name": "Cost (credits)",
         "objective": "maximise metric per credit across the whole fleet",
         "metric": "metric points per credit; price per 1M tokens by hardware class",
-        "mechanism": "credit ledger with early-provider epoch multiplier and bounded utilisation market multiplier; per-class price discovery",
-        "modules": ["credits.py", "docs/DISTRIBUTED_COMPUTE.md"],
+        "mechanism": "credit ledger with quorum issuance (>=2 distinct verifiers != subject, artifact-hash nullifiers, signed class table), early-provider epoch multiplier and bounded utilisation market multiplier (protocol queue oracle); protocol-constant 100bps fee to a threshold-multisig treasury and a designed per-class price index linking venues",
+        "modules": ["credits.py", "market.py", "docs/DISTRIBUTED_COMPUTE.md"],
         "status": "partial",
     },
     {

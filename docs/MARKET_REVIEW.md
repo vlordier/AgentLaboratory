@@ -148,3 +148,41 @@ detectable post-hoc even if not prevented).
    fee rate set from measured replication cost, not fixed 1%.
 5. **Finality**: checkpoint quorum by staked labs; delivery only
    against checkpointed spends; per-lab pre-finality exposure caps.
+
+## Resolution round 2 (market fixes)
+
+Status key for this round — read it literally, this round is mostly a
+*specification* round:
+
+- **fixed** = fixed in the target protocol design specified in
+  `DISTRIBUTED_COMPUTE.md` §3 (parallel `credits.py`/`market.py` work
+  implements it; as of this writing those changes are being made in
+  parallel and are **not** all landed/verified in-tree, so "fixed"
+  here does **not** claim the running code already does this);
+- **designed** = specified, not built;
+- **residual** = still open after the target design, typically because
+  the fix needs staked/scarce identities or governance beyond code.
+
+| Finding | Status | Resolution in target design |
+|---|---|---|
+| M1 Colluding verifier pairs mint unbounded credits | fixed (target) | Quorum issuance: ≥2 distinct verifiers (issuer + cosigners), all ≠ subject; `reference` = 64-hex artifact hash consumed exactly once (nullifier); amount caps per work kind; `hardware_factor` from signed class table (token work factor = 1.0); `ts` validity window vs genesis/checkpoint time. |
+| M2 Every multiplier input self-asserted; ts is money | fixed (target) | Utilisation from the protocol queue oracle, not the issuer (§3.3); multipliers/ordering from checkpoint time — ordering by checkpoint sequence, not claimed `ts`; `ts` window-checked; settlement replay uses explicit `replay_now` windows (§3.9). Epoch premium reframed as decaying with network age in checkpoint time, with `{A, τ, genesis}` as governance-set protocol constants (changing them = param-epoch migration). |
+| M3 Shill bidding collapses Vickrey procurement | fixed (target, in-module) + residual | Deposits enforced as in-module records with slashable lists: non-reveal slashes the bid deposit, non-delivery slashes the winner's, and payment settles only via `settle_on_delivery` after a verified delivery receipt. **Residual:** a shill still profits if identities are free — "one bid per staked passport" / buyer–bidder separation requires staked identities beyond what code alone can create. |
+| M4 Double auction pins on dust; orders unauthenticated | fixed (target) | Signed, escrowed orders with deadlines; owner-level self-trade exclusion (all of an owner's labs, not one key); min-lot price formation so dust orders cannot pin the clearing price. Price collars vs the class index remain with M7 (designed, below). |
+| M5 AMM sandwichable; spot price is a toxic oracle | fixed (target) + designed | `min_out` + deadline params on swaps; LP shares + withdrawal so inventory risk has identifiable bearers. **Designed:** never price off spot — TWAP/class-index oracle depends on the M7 index, which is not built yet. |
+| M6 Fee avoidance & the unspendable treasury | fixed (target) | Fee is a protocol constant (100 bps) applied at replay; per-record `fee_bps` fields are ignored by replay. Treasury = threshold multisig of guardian labs whose derived lab ids are the treasury identity; fee budget published. Expiry moves to FIFO lots, default 365d. |
+| M7 Three venues, three unlinked prices | designed | Class price index as the single linking mechanism (signed-benchmark-derived, venues initialised/banded against it; price bands likewise designed-not-implemented). **Venues are currently independent** — the index is designed, not computed in-tree. |
+| High: verification unpaid ⇒ rubber-stamp equilibrium | residual | Quorum/cosign duties (§3.1, §3.9) raise the cost of rubber-stamping, and the published fee budget can fund verifier pay, but verifier fees/bonds/clawback record types and a replication-cost-derived fee rate are **not** part of this round's specified fixes. Still open. |
+| High: intertemporal arbitrage dominates | fixed (target) in part + residual | FIFO expiry lots (default 365d) and `replay_now` windows close the non-FIFO / far-future-`ts`-expires-everyone holes. **Residual:** no redemption anchor price until the M7 class index exists (designed). |
+| High: single-bidder monopoly extracts full reserve | residual | No share caps/must-offer in this round; index-priced reserves wait on M7 (designed). Still open. |
+| High: claim land-grab; `match_score` trusts passports verbatim | designed | Passport benchmark claims are now explicit self-attested fields (`benchmark_tok_s: null`, `benchmark_source: "none-speculative"`, `energy_tok_per_watt: null` in `scripts/hardware_probe.py`); matching (in parallel `coordination.py` work) is to prefer `benchmark_tok_s` and discount spec-only passports, and fits may require a benchmark when the envelope asks. **Canary benchmarks are designed-not-built**, so the trust gap is labelled, not closed. |
+| High: no finality threshold; blind cosigning | fixed (target) + residual | Finalized checkpoint sets define settlement-grade replay (pending/included-nowhere spends excluded), `replay_now` windows, and cosigning requires verifying the root against the cosigner's own merged view (§3.9). **Residual:** a stake/governance-weighted cosigner set (vs a bare signer count) is beyond this round's code. |
+
+Net: M1, M2, M4, M6 and the finality semantics are closed *as
+specification* (implementation landing in parallel — re-probe before
+calling them fixed in-tree); M3/M5 are fixed only where code can reach
+(deposit records/slashing lists, `min_out`/deadline, LP shares), with
+identity-scarcity and oracle residuals explicitly carried; M7 (price
+index + price bands), canary benchmarks, and paid verification remain
+designed/residual. Do not cite this round as evidence that any of
+those are running today.
