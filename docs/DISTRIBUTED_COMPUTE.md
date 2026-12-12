@@ -191,7 +191,50 @@ Regulation shared by all venues:
   provider cannot win price and fail delivery without losing the
   credits *and* reputation. Defaults are priced by the ledger.
 
-### 3.7 What this deliberately is not
+### 3.7 Distributed ledger: replication without a blockchain
+
+The market (§3.6) needs one ledger every lab can verify — without
+becoming a token/chain (§3.8). The mechanism is implemented in
+[`distributed_ledger.py`](../distributed_ledger.py), in four pieces:
+
+1. **Segmented signed ledgers (keep what exists).** Each lab's
+   `CreditLedger` is a single-writer hash-chained segment: within a
+   segment, double-spends are impossible by construction (balance is
+   replay-checked at issue). Segments sync like the announcement log —
+   dedupe by `record_hash`, verify signature+hash on receipt.
+2. **Deterministic merge-replay (convergence without consensus).**
+   Global state is *derived*, never voted on: replicas holding the same
+   entry set sort by `(ts, record_hash)` and replay earn/spend/fee
+   rules identically (`merge_entries`). A forked double-spend loses
+   deterministically on every replica — the later spend in replay
+   order finds insufficient balance and is invalid. Same inputs ⇒
+   same balances, same merkle root, on every honest node. (CRDT-shaped:
+   commutative, idempotent, convergent.)
+3. **Witnessed checkpoints (accountability, not consensus).** Labs
+   periodically sign `(height, merkle_root)` checkpoints over their
+   merged view and cosign each other's — transparency-log witnessing.
+   A k-of-n distinct-cosigner checkpoint cannot be quietly rewritten;
+   two roots signed by one lab at one height are a self-contained
+   **equivocation proof** (`detect_equivocation`) feeding reputation
+   slashing (`GOVERNANCE.md`).
+4. **External anchoring (timestamping, optional).** A checkpoint root
+   anchors into git (today: federation repo commit) or a public chain
+   (tomorrow) via `make_anchor`. This buys public timestamp/existence
+   proofs without importing token trust or consensus costs.
+
+Why not a blockchain? It would solve ordering by making every lab run
+consensus and pay for it in latency/fees/token exposure — to protect a
+ledger whose entries are already signed, replicated, and replay-checked.
+The known gap is *equivocation before detection* (a lab can fork its
+segment until checkpoints catch it) and *censorship by non-propagation*
+(mitigated by k-replication and pinning duties). **Graduation trigger:**
+if participation becomes permissionless-anonymous at high value, replace
+cosigned checkpoints with a BFT validator epoch (threshold-signed
+checkpoints, reputation/stake-weighted set — the Bittensor-shaped
+option of §3.6). Entry formats and replay rules carry over unchanged;
+only who may checkpoint changes.
+
+### 3.8 What this deliberately is not
 
 - **Not a token.** No chain, no emission schedule to speculate on, no
   external market to crash. Credits are an internal accounting unit

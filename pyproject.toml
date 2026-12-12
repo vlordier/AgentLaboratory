@@ -81,6 +81,7 @@ py-modules = [
     "coordination",
     "credits",
     "discovery",
+    "distributed_ledger",
     "identity",
     "inference",
     "levers",

@@ -35,6 +35,7 @@ local inference backend.
 | `searchindex.py` | Local BM25 index; federated merge | `LocalIndex.search`, `federated_search` |
 | `credits.py` | Compute-credit ledger (early/market multipliers) | `CreditLedger.issue_earn/issue_spend/balance` |
 | `market.py` | Auctions & AMM (procurement, double, per-class pools) | `SealedBidAuction`, `batch_double_auction`, `ClassPool` |
+| `distributed_ledger.py` | Ledger replication: deterministic merge-replay, witnessed checkpoints, equivocation proofs | `merge_entries`, `make_checkpoint/cosign_checkpoint`, `detect_equivocation` |
 | `privacy.py` | Sealed artifacts, DP noise, prompt redaction | `seal/open_envelope`, `add_gaussian_noise`, `redact_secrets` |
 | `node.py` | `agentlab node` CLI | `init`, `doctor`, `passport`, `status` |
 | `scripts/hardware_probe.py` | Machine passport prober | `build_passport`, `--slug` |
