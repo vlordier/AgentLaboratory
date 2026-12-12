@@ -6,12 +6,24 @@ fresh temporary directory (unless ``cwd`` is given), with a minimal
 allowlisted environment, CPU/memory rlimits where supported, and a
 wall-clock timeout that kills the whole process group.
 
-Isolation-lite, not a security boundary: a subprocess with a scrubbed
-environment can still read/write anything the parent user can, open
-sockets, fork, etc. This is a convenience/containment layer for
-accidental damage and runaway code, not protection against hostile
-code. Real isolation (containers/jails/VMs) is a Phase 2+ concern —
-see docs/DISTRIBUTED.md / docs/HARDWARE.md.
+**NOT a security boundary.** The child runs as the *same UID* as the
+parent, in the same mount/network namespaces: despite the scrubbed
+environment and temporary ``HOME``, it can still read/write any file the
+parent user can (including the parent's real ``HOME``, key files and
+this repository — env scrubbing only withholds the *values* from its
+environment, not filesystem access), open sockets, fork, and otherwise
+act with the parent's full authority. This is a convenience/containment
+layer for accidental damage and runaway code, not protection against
+malicious code.
+
+**NEVER use this sandbox for hostile or adversarial code** (e.g. code
+written by an attacker, or treated as fully untrusted). Hostile code
+requires a real isolation boundary — a container/VM/jail/TEE with a
+pinned image, no credentials mounted, restricted network egress and
+resource quotas (Phase 2+ concern; see docs/DISTRIBUTED.md /
+docs/HARDWARE.md). LLM-generated code is untrusted-ish at best and is
+only tolerated here because the calling workflow accepts that residual
+risk; containers remain required for anything stronger.
 """
 
 from __future__ import annotations
@@ -33,20 +45,78 @@ __all__ = ["run_sandboxed", "scrub_env"]
 
 _MAX_CAPTURE_CHARS = 100_000
 
-_SENSITIVE_MARKERS = ("API_KEY", "TOKEN", "SECRET", "PASSWORD")
+_SENSITIVE_MARKERS = (
+    "API_KEY",
+    "TOKEN",
+    "SECRET",
+    "PASSWORD",
+    "PASSWD",
+    "PRIVATE",
+    "CREDENTIAL",
+    "DATABASE_URL",
+    "SSH_AUTH_SOCK",
+)
+
+# Exact (upper-cased) keys that are always dropped, even when no marker
+# above fires: dynamic-loader hijack vectors, the Python module path,
+# and the canonical cloud/forge credential variable names.
+_SENSITIVE_EXACT_KEYS = frozenset({
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "DYLD_INSERT_LIBRARIES",
+    "DYLD_LIBRARY_PATH",
+    "PYTHONPATH",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "GITHUB_TOKEN",
+    "HUGGINGFACE_TOKEN",
+    "HF_TOKEN",
+})
+
+# Credential-carrying namespaces: everything under AWS_/GITHUB_ is
+# dropped except the two harmless region selectors below.
+_SENSITIVE_PREFIXES = ("AWS_", "GITHUB_")
+_ENV_ALLOWLIST_EXCEPTIONS = frozenset({"AWS_REGION", "AWS_DEFAULT_REGION"})
 
 # Minimal environment allowlist copied from the parent environment.
-# Notably absent: anything secret-looking and anything application
-# specific — callers opt in explicitly via env_extra (still scrubbed).
-_ENV_ALLOWLIST = ("PATH", "HOME", "LANG", "SystemRoot")
+# Notably absent: HOME (the child gets the sandbox working directory as
+# HOME instead — see _build_env), anything secret-looking and anything
+# application specific — callers opt in explicitly via env_extra (still
+# scrubbed).
+_ENV_ALLOWLIST = ("PATH", "LANG", "SystemRoot")
+
+
+def _is_sensitive_key(key) -> bool:
+    """True if an environment key name looks credential-/loader-sensitive."""
+    upper = str(key).upper()
+    if upper in _ENV_ALLOWLIST_EXCEPTIONS:
+        return False
+    if upper in _SENSITIVE_EXACT_KEYS:
+        return True
+    if any(marker in upper for marker in _SENSITIVE_MARKERS):
+        return True
+    return upper.startswith(_SENSITIVE_PREFIXES)
 
 
 def scrub_env(env: dict) -> dict:
-    """Return ``env`` minus any key containing a sensitive marker.
+    """Return ``env`` minus any sensitive-looking key.
 
-    A key is dropped when its upper-cased name contains any of
-    ``API_KEY``, ``TOKEN``, ``SECRET`` or ``PASSWORD`` (so ``api_key``,
-    ``MY_AUTH_TOKEN``, ``client_secret`` and ``db_password`` all go).
+    A key is dropped when its upper-cased name:
+
+    - contains any of ``API_KEY``, ``TOKEN``, ``SECRET``, ``PASSWORD``,
+      ``PASSWD``, ``PRIVATE``, ``CREDENTIAL``, ``DATABASE_URL`` or
+      ``SSH_AUTH_SOCK`` (so ``api_key``, ``MY_AUTH_TOKEN``,
+      ``client_secret``, ``db_password``, ``PRIVATE_KEY``,
+      ``*_CREDENTIALS`` and ``worker_DATABASE_URL`` all go), or
+    - is exactly one of ``LD_PRELOAD``, ``LD_LIBRARY_PATH``,
+      ``DYLD_INSERT_LIBRARIES``, ``DYLD_LIBRARY_PATH``, ``PYTHONPATH``,
+      ``AWS_ACCESS_KEY_ID``, ``AWS_SECRET_ACCESS_KEY``,
+      ``AWS_SESSION_TOKEN``, ``GITHUB_TOKEN``, ``HUGGINGFACE_TOKEN`` or
+      ``HF_TOKEN``, or
+    - starts with ``AWS_`` or ``GITHUB_`` — except ``AWS_REGION`` and
+      ``AWS_DEFAULT_REGION``, which are harmless selectors and kept.
+
     ``None`` is treated as empty. Values and other keys pass through
     unchanged; the input is not mutated.
     """
@@ -54,14 +124,13 @@ def scrub_env(env: dict) -> dict:
         return {}
     cleaned: dict = {}
     for key, value in dict(env).items():
-        upper = str(key).upper()
-        if any(marker in upper for marker in _SENSITIVE_MARKERS):
+        if _is_sensitive_key(key):
             continue
         cleaned[key] = value
     return cleaned
 
 
-def _build_env(env_extra: dict | None) -> dict[str, str]:
+def _build_env(env_extra: dict | None, home: str | None = None) -> dict[str, str]:
     base: dict[str, str] = {}
     for key in _ENV_ALLOWLIST:
         if key in os.environ:
@@ -74,6 +143,11 @@ def _build_env(env_extra: dict | None) -> dict[str, str]:
     merged = dict(base)
     # Scrub even caller-supplied extras: a secret must never reach the child.
     merged.update(scrub_env(env_extra or {}))
+    if home is not None:
+        # HOME is always the sandbox working directory, never the
+        # parent's HOME — and overrides any HOME in env_extra, so the
+        # child cannot be pointed at the parent's home by a caller.
+        merged["HOME"] = str(home)
     return {str(k): str(v) for k, v in merged.items()}
 
 
@@ -164,10 +238,12 @@ def run_sandboxed(
     Executes ``[sys.executable, "-I", "-c", code]`` (never ``shell=True``,
     so shell metacharacters in ``code`` stay literal Python source) in
     a fresh ``TemporaryDirectory`` unless ``cwd`` is given. The child
-    environment is a minimal allowlist (``PATH``, ``HOME``, ``LANG``,
-    ``SystemRoot`` on Windows) plus ``env_extra``, with every
-    secret-looking key (see :func:`scrub_env`) removed — including from
-    ``env_extra`` and from the parent environment.
+    environment is a minimal allowlist (``PATH``, ``LANG``, ``SystemRoot``
+    on Windows) plus ``env_extra``, with every secret-looking key (see
+    :func:`scrub_env`) removed — including from ``env_extra`` and from the
+    parent environment. The child's ``HOME`` is always set to the working
+    directory in use (``cwd_used``) — never the parent's ``HOME``, and
+    overriding any ``HOME`` passed via ``env_extra``.
 
     ``RLIMIT_CPU`` (ceil(timeout)+5 s) and, where supported,
     ``RLIMIT_AS`` (``memory_mb``) are applied via ``preexec_fn``, each
@@ -182,7 +258,6 @@ def run_sandboxed(
     Isolation-lite only — see the module docstring. Not a security
     boundary against hostile code.
     """
-    env = _build_env(env_extra)
     preexec_fn = _make_preexec_fn(timeout_s, memory_mb)
     started = time.monotonic()
 
@@ -193,6 +268,10 @@ def run_sandboxed(
             )
         else:
             cwd_used = str(cwd)
+
+        # Build the child env only now that cwd_used is known, so HOME
+        # can be pinned to it (see _build_env).
+        env = _build_env(env_extra, home=cwd_used)
 
         try:
             proc = subprocess.Popen(

@@ -302,6 +302,9 @@ import matplotlib.pyplot as plt
 # be visible to executed (LLM-generated) code: anything ending in
 # ``_API_KEY``, anything starting with OPENAI / ANTHROPIC / DEEPSEEK /
 # GEMINI, and HF_TOKEN.  Ordinary variables such as PATH and HOME are kept.
+# NOTE: the live execute_code path now goes through sandbox.run_sandboxed,
+# whose wider scrub_env (sandbox.py) is the operative protection; these
+# helpers are retained for backwards compatibility.
 _SECRET_ENV_PREFIXES = ("OPENAI", "ANTHROPIC", "DEEPSEEK", "GEMINI", "HF_TOKEN")
 
 def _is_secret_env_key(key):
@@ -313,81 +316,92 @@ def _scrubbed_env(environ=None):
     source = os.environ if environ is None else environ
     return {k: v for k, v in source.items() if not _is_secret_env_key(k)}
 
-def worker_run_code(code_str, output_queue, env=None, workdir=None):
-    # Residual risk: this still exec()s LLM-generated code in-process in the
-    # worker.  Env scrubbing + an isolated per-call working directory are
-    # the mitigation here, not a full sandbox rewrite.
-    output_capture = io.StringIO()
-    sys.stdout = output_capture
-    _cleanup_dir = None
-    _orig_cwd = None
-    try:
-        # Scrub secrets from the child's environment before exec'ing any
-        # generated code, so executed code cannot read API keys/tokens
-        # (PATH, HOME, etc. are preserved by _scrubbed_env).
-        scrubbed = _scrubbed_env(env if env is not None else os.environ)
-        os.environ.clear()
-        os.environ.update(scrubbed)
-        # Keep the caller's directory importable (e.g. for
-        # ``from utils import *``) after switching to the isolated workdir.
-        _cwd = os.getcwd()
-        _orig_cwd = _cwd
-        if _cwd not in sys.path:
-            sys.path.insert(0, _cwd)
-        if workdir is None:
-            workdir = tempfile.mkdtemp(prefix="agentrxiv_exec_")
-            _cleanup_dir = workdir
-        os.chdir(workdir)
-        # Create a globals dictionary with __name__ set to "__main__"
-        globals_dict = {"__name__": "__main__"}
-        exec(code_str, globals_dict)
-    except Exception as e:
-        output_capture.write(f"[CODE EXECUTION ERROR]: {str(e)}\n")
-        traceback.print_exc(file=output_capture)
-    finally:
-        sys.stdout = sys.__stdout__
-        if _orig_cwd is not None:
-            try:
-                os.chdir(_orig_cwd)
-            except OSError:
-                pass
-        if _cleanup_dir is not None:
-            shutil.rmtree(_cleanup_dir, ignore_errors=True)
-    output_queue.put(output_capture.getvalue())
+def _sandbox_result_to_output(result, timeout):
+    """Format a ``sandbox.run_sandboxed`` result as ``execute_code`` output.
+
+    Preserves the historical string contract relied on by callers
+    (mlesolver/ai_lab_repo check for the ``[CODE EXECUTION ERROR]``
+    substring):
+
+    - success (returncode 0): the child's stdout exactly (stderr dropped);
+    - timeout: the historical timeout sentence, verbatim;
+    - any other failure: stdout printed before the failure, then a
+      ``[CODE EXECUTION ERROR]: <exception summary>`` line followed by the
+      child's stderr (the traceback), mirroring the old worker which
+      appended that marker line plus traceback to the captured stdout.
+    """
+    stdout = result.get("stdout") or ""
+    stderr = result.get("stderr") or ""
+    if result.get("timed_out"):
+        return (f"[CODE EXECUTION ERROR]: Code execution exceeded the timeout limit of {timeout} seconds. "
+                "You must reduce the time complexity of your code.")
+    if result.get("returncode") == 0:
+        return stdout
+    parts = []
+    if stdout:
+        parts.append(stdout if stdout.endswith("\n") else stdout + "\n")
+    stderr_lines = [line for line in stderr.splitlines() if line.strip()]
+    summary = (
+        stderr_lines[-1].strip()
+        if stderr_lines
+        else f"process exited with returncode {result.get('returncode')}"
+    )
+    parts.append(f"[CODE EXECUTION ERROR]: {summary}\n")
+    if stderr:
+        parts.append(stderr if stderr.endswith("\n") else stderr + "\n")
+    return "".join(parts)
+
+
+def worker_run_code(code_str, output_queue, env=None, workdir=None, timeout=600):
+    """Back-compat wrapper: run ``code_str`` via the sandbox, queue its output.
+
+    Kept for callers of the old multiprocessing worker (no in-repo caller
+    remains besides history — ``execute_code`` no longer uses it). The
+    code is run *as-is* through ``sandbox.run_sandboxed`` — no ``from
+    utils import *`` prelude is added here (``execute_code`` adds it) and
+    there is no in-process execution of generated code. ``env``, when
+    given, is passed as the sandbox ``env_extra`` (scrubbed by the
+    sandbox); when None the sandbox's minimal allowlisted environment is
+    used. ``workdir``, when given, is the sandbox cwd (and its ``HOME``);
+    otherwise a fresh temporary directory is used and removed afterwards.
+    The formatted output string (see :func:`_sandbox_result_to_output`)
+    is put on ``output_queue``, as the old worker did with captured stdout.
+    """
+    from sandbox import run_sandboxed
+
+    result = run_sandboxed(code_str, timeout_s=timeout, env_extra=env, cwd=workdir)
+    output_queue.put(_sandbox_result_to_output(result, timeout))
+
 
 def execute_code(code_str, timeout=600, MAX_LEN=1000):
-    # Residual risk: this still exec()s LLM-generated code (in a child
-    # process).  The mitigations in scope are scrubbing secrets from the
-    # child environment and running in a per-call temporary working
-    # directory -- not a full sandbox rewrite.
-    #code_str = code_str.replace("\\n", "\n")
-    code_str = "from utils import *\n" + code_str
+    # Generated (LLM-written) code now runs through sandbox.run_sandboxed
+    # (subprocess: sys.executable -I -c, scrubbed minimal env with HOME set
+    # to the per-call temp cwd, wall-clock timeout killing the process
+    # group) instead of exec() inside a multiprocessing worker. This is
+    # containment, NOT a security boundary for hostile code — see
+    # sandbox.py's module docstring. MAX_LEN is preserved for signature
+    # compatibility; it was unused by the previous implementation too.
     if "load_dataset('pubmed" in code_str:
         return "[CODE EXECUTION ERROR] pubmed Download took way too long. Program terminated"
     if "exit(" in code_str:
         return "[CODE EXECUTION ERROR] The exit() command is not allowed you must remove this."
-    output_queue = multiprocessing.Queue()
-    # Pass a scrubbed copy of the environment to the child; the worker also
-    # re-scrubs its own os.environ before exec'ing generated code.
-    child_env = _scrubbed_env()
-    # Per-call temp working directory: avoids collisions (e.g. on
-    # downloaded-paper.pdf, figures, scratch files) in the shared CWD.
-    workdir = tempfile.mkdtemp(prefix="agentrxiv_exec_")
-    proc = multiprocessing.Process(target=worker_run_code, args=(code_str, output_queue, child_env, workdir))
-    try:
-        proc.start()
-        proc.join(timeout)
-        if proc.is_alive():
-            proc.terminate()  # Forcefully kill the process
-            proc.join(timeout=5)
-            if proc.is_alive():
-                proc.kill()
-                proc.join()
-            return (f"[CODE EXECUTION ERROR]: Code execution exceeded the timeout limit of {timeout} seconds. "
-                    "You must reduce the time complexity of your code.")
-        else:
-            if not output_queue.empty(): output = output_queue.get()
-            else: output = ""
-            return output
-    finally:
-        shutil.rmtree(workdir, ignore_errors=True)
+    from sandbox import run_sandboxed
+
+    # ``-I`` drops the cwd/script dir from sys.path, so put this file's
+    # directory (where utils.py lives) on sys.path explicitly — the old
+    # worker did the equivalent by inserting the caller's cwd — then apply
+    # the historical prelude.
+    _repo_dir = os.path.dirname(os.path.abspath(__file__))
+    prelude = (
+        "import sys as _agentlab_sys\n"
+        f"_agentlab_sys.path.insert(0, {_repo_dir!r})\n"
+        "from utils import *\n"
+    )
+    # MPLBACKEND=Agg preserves the non-interactive backend the old
+    # forked/spawned worker inherited from this module's
+    # matplotlib.use('Agg') — generated plotting code must not try to
+    # open a GUI in the sandbox child.
+    result = run_sandboxed(
+        prelude + code_str, timeout_s=timeout, env_extra={"MPLBACKEND": "Agg"}
+    )
+    return _sandbox_result_to_output(result, timeout)
