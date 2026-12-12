@@ -9,31 +9,52 @@ on the same balances. A spend that would overdraw at its replay
 position (e.g. a forked double-spend) is invalid on every replica —
 deterministically, without consensus.
 
-Replay verification (``merge_entries``) applies the same rules as
-``credits.CreditLedger`` replay, so a record that would not count in a
-local balance cannot count merged either:
+Replay verification (``merge_entries``) is delegated to
+``credits.replay_entries`` — the same core replay ``CreditLedger.
+balance`` uses — so a record that would not count in a local balance
+cannot count merged either:
 
 - record hash + signature must verify, and the lab id *derived* from
   ``signer_public_key`` must equal the record's claimed ``lab_id``
   (a signer cannot claim another lab's id — framing is impossible);
-- earns: issuer != subject (no self-issuance) and ``credits`` must
+- earns: issuer != subject (no self-issuance), at least
+  ``MIN_VERIFIERS`` distinct verifiers with valid cosignatures, a
+  64-hex ``reference`` used exactly once (nullifier), amount caps and
+  hardware-factor rules (token kinds 1.0; seconds kinds the class
+  table for a ``passport_slug``, else <= 30), and ``credits`` must
   match recomputation from amount/work_kind/hardware_factor/
   utilization/ts under the canonical protocol constants
   (``credits.PROTOCOL_*``). A ``params`` field, when present, must
   equal those protocol constants exactly, else the record is invalid
   ("non-protocol params") — a fake genesis cannot mint extra credits;
-- spends: the derived signer must equal ``subject`` (the spender),
-  and the fee is taken from the record's own ``fee_bps`` (fallback
-  ``PROTOCOL_FEE_BPS``), not from the merging replica's setting;
+- spends: the derived signer must equal ``subject`` (the spender);
+  the fee is always the protocol constant ``PROTOCOL_FEE_BPS`` — a
+  record's own ``fee_bps`` is ignored on replay, so fee avoidance
+  cannot be crafted in;
+- lots are FIFO with expiry (see credits.replay_entries): spends
+  consume the oldest unexpired lots, and unspent lots older than
+  ``expiry_days`` at the evaluation time drop out of the balances.
+  Evaluation time is ``replay_now`` when given, else the maximum ts
+  in the entry set (deterministic for a fixed set);
 - all amount/credit/ts values must be finite.
+
+Finality (``finalized_record_hashes``): when a finalized hash set is
+provided, the returned balances/``valid`` are the *settlement-grade*
+view — spend/treasury_spend records whose hash is not in the set do
+not debit and are not in ``valid``; those that would have been valid
+in the full replay are returned as ``pending_spends`` instead. With
+the default ``finalized_record_hashes=None`` every valid spend
+settles (compatibility behaviour) and ``pending_spends`` is empty.
 
 Accountability instead of consensus:
 
 - **Checkpoints** — labs periodically sign (height, merkle_root) over
   their merged view and *cosign* each other's (transparency-log style
-  witnessing). A quorum of distinct cosigners makes a checkpoint hard
-  to rewrite retroactively. Claimed lab ids are always checked
-  against the id derived from the signer's public key.
+  witnessing). A quorum of distinct cosigners (``verify_checkpoint``
+  defaults to 2 signers) makes a checkpoint hard to rewrite
+  retroactively. Claimed lab ids are always checked against the id
+  derived from the signer's public key, and ``cosign_checkpoint``
+  refuses to blindly cosign a root other than ``expected_root``.
 - **Equivocation proofs** — two different roots signed by the same lab
   at the same height are cryptographic proof of misbehaviour
   (``detect_equivocation``), feeding reputation slashing (GOVERNANCE.md).
@@ -55,6 +76,7 @@ import math
 
 from credits import (
     PROTOCOL_AMPLITUDE,
+    PROTOCOL_EXPIRY_DAYS,
     PROTOCOL_FEE_BPS,
     PROTOCOL_GENESIS_TS,
     PROTOCOL_TAU_DAYS,
@@ -62,7 +84,9 @@ from credits import (
     WORK_UNIT_SIZES,
     epoch_multiplier,
     market_multiplier,
+    replay_entries,
 )
+from credits import _verify_record_detailed as _credits_verify_detailed
 from identity import canonical_json, lab_id_from_public_der, verify_json
 
 __all__ = [
@@ -79,8 +103,9 @@ __all__ = [
 _CHECKPOINT_SCHEMA = "agentlab-ledger-checkpoint/1"
 _ANCHOR_SCHEMA = "agentlab-ledger-anchor/1"
 _PROTOCOL_FEE_BPS = PROTOCOL_FEE_BPS  # must match CreditLedger defaults network-wide
-_ENTRY_TYPES = {"earn", "spend"}
-_MAX_HARDWARE_FACTOR = 1000.0
+_ENTRY_TYPES = {"earn", "spend", "treasury_spend"}
+_SPEND_TYPES = {"spend", "treasury_spend"}
+_MAX_HARDWARE_FACTOR = 30.0
 
 _PROTOCOL_PARAMS = {
     "genesis_ts": PROTOCOL_GENESIS_TS,
@@ -104,11 +129,10 @@ def _is_finite_number(value) -> bool:
 
 
 def _record_fee_bps(rec: dict):
-    """Recorded spend fee (bps), protocol fallback, or None if invalid.
+    """Legacy helper: recorded spend fee, protocol fallback, or None.
 
-    Mirrors credits._record_fee_bps: the record's own top-level
-    ``fee_bps`` (else ``params.fee_bps``), else ``PROTOCOL_FEE_BPS``.
-    Present-but-non-finite/out-of-range fees make the record invalid.
+    Retained for compatibility only — merge replay ignores recorded
+    fees and always applies ``PROTOCOL_FEE_BPS``.
     """
     value = None
     if "fee_bps" in rec and rec.get("fee_bps") is not None:
@@ -143,7 +167,7 @@ def _recompute_earn_credits(rec: dict):
             return None
         if not _is_finite_number(ts):
             return None
-        hw = min(float(hardware_factor), _MAX_HARDWARE_FACTOR)
+        hw = float(hardware_factor)
         em = epoch_multiplier(float(ts), float(PROTOCOL_GENESIS_TS),
                               PROTOCOL_AMPLITUDE, PROTOCOL_TAU_DAYS)
         mm = market_multiplier(utilization)
@@ -174,66 +198,12 @@ def _params_are_protocol(rec: dict) -> bool:
         value = params.get(key)
         if not _is_finite_number(value) or float(value) != float(expected):
             return False
-    # No extra/missing keys beyond the protocol set.
     return set(params.keys()) == set(_PROTOCOL_PARAMS.keys())
 
 
 def _verify_record_detailed(rec):
-    """(ok, reason) — full per-record verification for merge replay."""
-    try:
-        if not isinstance(rec, dict):
-            return False, "malformed entry"
-        if rec.get("schema") != "agentlab-credit/1":
-            return False, "malformed entry"
-        rtype = rec.get("type")
-        if rtype not in _ENTRY_TYPES:
-            return False, "malformed entry"
-        lab_id = rec.get("lab_id")
-        if not isinstance(lab_id, str) or not lab_id:
-            return False, "malformed entry"
-        if not _is_finite_number(rec.get("ts")):
-            return False, "non-finite value"
-        credits = rec.get("credits")
-        if not _is_finite_number(credits) or float(credits) <= 0:
-            return False, "non-finite value"
-        # Hash + signer binding + signature (order preserves the
-        # historical "bad hash or signature" reason for tampered rows).
-        if rec.get("record_hash") != _record_hash(rec):
-            return False, "bad hash or signature"
-        try:
-            pub = bytes.fromhex(rec.get("signer_public_key", ""))
-        except Exception:
-            return False, "bad hash or signature"
-        derived_lab_id = lab_id_from_public_der(pub)
-        if derived_lab_id != lab_id:
-            return False, "lab_id does not match signer_public_key"
-        signed = {k: v for k, v in rec.items() if k not in ("signature", "record_hash")}
-        if not verify_json(pub, signed, rec.get("signature", "")):
-            return False, "bad hash or signature"
-        if not _params_are_protocol(rec):
-            return False, "non-protocol params"
-        if rtype == "earn":
-            subject = rec.get("subject")
-            if not isinstance(subject, str) or not subject:
-                return False, "malformed entry"
-            if subject == lab_id:
-                return False, "self-issuance"
-            expected = _recompute_earn_credits(rec)
-            if expected is None:
-                return False, "malformed entry"
-            if not _credits_match(credits, expected):
-                return False, "earn credits do not match recomputation"
-        else:  # spend
-            subject = rec.get("subject")
-            # Derived signer == lab_id (checked above): require the
-            # spender (subject) to be that signer.
-            if subject != derived_lab_id:
-                return False, "spend signer does not match subject"
-            if _record_fee_bps(rec) is None:
-                return False, "non-finite value"
-        return True, ""
-    except Exception:
-        return False, "malformed entry"
+    """(ok, reason) — stateless per-record verification via credits core."""
+    return _credits_verify_detailed(rec)
 
 
 def _verify_record(rec: dict) -> bool:
@@ -293,97 +263,119 @@ def merkle_root(record_hashes) -> str:
     return level[0]
 
 
-def merge_entries(entries: list[dict], fee_bps: int = _PROTOCOL_FEE_BPS,
-                  expiry_days: float | None = None) -> dict:
-    """Deterministically replay a merged entry set.
+def merge_entries(entries: list[dict], fee_bps: int = PROTOCOL_FEE_BPS,
+                  expiry_days: float | None = PROTOCOL_EXPIRY_DAYS,
+                  replay_now: float | None = None,
+                  finalized_record_hashes=None) -> dict:
+    """Deterministically replay a merged entry set via credits.replay_entries.
 
     Returns {"balances": {lab_id: float}, "valid": [...], "invalid":
     [{"record":..., "reason":...}], "root": merkle root of valid hashes,
-    "height": len(valid)}. Invalid = bad signature/hash, signer/lab-id
+    "height": len(valid), "fee_bps": PROTOCOL_FEE_BPS,
+    "pending_spends": [...]}. Invalid = bad signature/hash, signer/lab-id
     binding mismatch, malformed or non-finite values, self-issuance,
-    earn credits that do not match protocol-params recomputation,
-    non-protocol ``params``, a forged spend (signer != subject),
-    self-payment, an expired earn (when ``expiry_days`` is set), or a
-    spend that overdraws at its replay position (double-spend loser).
-    Every replica with the same entry set converges to the same result
-    regardless of input order.
+    fewer than MIN_VERIFIERS verifiers, a duplicate earn reference,
+    amount-cap / hardware-factor violations, earn credits that do not
+    match protocol-params recomputation, non-protocol ``params``, a
+    forged spend (signer != subject), self-payment, a record
+    future-dated relative to ``replay_now`` ("future-dated"), or a
+    spend that overdraws unexpired FIFO lots at its replay position
+    (double-spend loser). Every replica with the same entry set
+    converges to the same result regardless of input order.
 
-    Fees: each spend's fee is taken from the record's own ``fee_bps``
-    (fallback ``PROTOCOL_FEE_BPS``); the ``fee_bps`` argument is kept
-    for compatibility and echoed in the result, but does not override
-    recorded fees.
+    Fees: always the protocol constant ``PROTOCOL_FEE_BPS``. The
+    ``fee_bps`` argument is a legacy parameter kept for compatibility
+    and is ignored (recorded fees are ignored too); the result's
+    ``fee_bps`` reports the protocol constant actually applied.
 
-    Expiry: when ``expiry_days`` is set, earns older than that many
-    days relative to the maximum ``ts`` in the (verified) entry set
-    are excluded as expired. Using the set's max ts as "now" keeps the
-    replay deterministic — every replica holding the same set agrees.
+    Expiry: FIFO lots (see credits.replay_entries). The evaluation
+    time for dropping expired unspent lots is ``replay_now`` when
+    given, otherwise the maximum ts in the verified entry set —
+    deterministic for a fixed set. ``expiry_days=None`` disables
+    expiry. When ``replay_now`` is given, records with ts greater
+    than ``replay_now + 300`` are invalid ("future-dated") and never
+    replayed.
+
+    Finality: when ``finalized_record_hashes`` is provided, only
+    spend/treasury_spend records in that set debit in the returned
+    (settlement-grade) replay; spends that are valid in the full
+    replay but not finalized are excluded from ``valid``/balances
+    and listed in ``pending_spends``. ``finalized_record_hashes=None``
+    (default) settles every valid spend and ``pending_spends`` is [].
     """
-    if expiry_days is not None:
-        if not _is_finite_number(expiry_days) or float(expiry_days) < 0:
-            raise ValueError("expiry_days must be a finite non-negative number or None")
-        expiry_days = float(expiry_days)
-    seen: dict[str, dict] = {}
-    invalid: list[dict] = []
+    if replay_now is not None:
+        if not _is_finite_number(replay_now):
+            raise ValueError("replay_now must be a finite number or None")
+        replay_now = float(replay_now)
+    # Partition future-dated records (only meaningful against a
+    # caller-supplied replay clock; replay_entries itself is
+    # clock-free apart from the expiry evaluation time).
+    future_invalid: list[dict] = []
+    active: list[dict] = []
+    seen_future: set[str] = set()
     for rec in entries:
-        if not isinstance(rec, dict):
-            invalid.append({"record": rec, "reason": "malformed entry"})
-            continue
-        rh = rec.get("record_hash")
-        if rh and rh in seen:
-            continue
-        ok, reason = _verify_record_detailed(rec)
-        if not ok:
-            invalid.append({"record": rec, "reason": reason})
-            continue
-        seen[rec["record_hash"]] = rec
-
-    ordered = sorted(seen.values(), key=lambda r: (float(r.get("ts", 0.0)), r["record_hash"]))
-    now_ts = max((float(r.get("ts", 0.0)) for r in ordered), default=None)
-    balances: dict[str, float] = {}
-    valid: list[dict] = []
-
-    def credit(lab: str, amt: float) -> None:
-        balances[lab] = round(balances.get(lab, 0.0) + amt, 6)
-
-    def debit(lab: str, amt: float) -> None:
-        balances[lab] = round(balances.get(lab, 0.0) - amt, 6)
-
-    for rec in ordered:
-        rtype = rec.get("type")
-        subject = rec.get("subject")
-        amt = float(rec.get("credits", 0) or 0)
-        if rtype == "earn" and subject and amt > 0:
-            if (expiry_days is not None and now_ts is not None
-                    and (now_ts - float(rec.get("ts", 0.0))) > expiry_days * 86400.0):
-                invalid.append({"record": rec, "reason": "expired earn"})
+        if (replay_now is not None and isinstance(rec, dict)
+                and _is_finite_number(rec.get("ts"))
+                and float(rec["ts"]) > replay_now + 300):
+            rh = rec.get("record_hash")
+            if rh and rh in seen_future:
                 continue
-            credit(subject, amt)
-            valid.append(rec)
-        elif rtype == "spend" and subject and amt > 0:
-            recipient = rec.get("credit_to")
-            if recipient is not None and recipient == subject:
-                invalid.append({"record": rec, "reason": "self-payment"})
+            if rh:
+                seen_future.add(rh)
+            future_invalid.append({"record": rec, "reason": "future-dated"})
+            continue
+        active.append(rec)
+
+    balances, valid, invalid = replay_entries(
+        active, expiry_days=expiry_days, now_ts=replay_now)
+
+    pending_spends: list[dict] = []
+    if finalized_record_hashes is not None:
+        finalized = set(finalized_record_hashes)
+        pending_spends = [
+            r for r in valid
+            if r.get("type") in _SPEND_TYPES and r.get("record_hash") not in finalized
+        ]
+        filtered = [
+            r for r in active
+            if not (isinstance(r, dict)
+                    and r.get("type") in _SPEND_TYPES
+                    and r.get("record_hash")
+                    and r["record_hash"] not in finalized)
+        ]
+        balances, valid, invalid_f = replay_entries(
+            filtered, expiry_days=expiry_days, now_ts=replay_now)
+        merged_invalid: list[dict] = list(future_invalid) + list(invalid_f)
+        # Surface full-replay invalids for excluded (unfinalized)
+        # spends that the filtered replay never saw.
+        for item in invalid:
+            rec = item.get("record")
+            if not (isinstance(rec, dict) and rec.get("type") in _SPEND_TYPES):
                 continue
-            if balances.get(subject, 0.0) < amt:
-                invalid.append({"record": rec, "reason": "insufficient balance (double-spend loser)"})
+            rh = rec.get("record_hash")
+            if rh and rh in finalized:
                 continue
-            debit(subject, amt)
-            if recipient:
-                rec_fee_bps = _record_fee_bps(rec)
-                # Verified above, so rec_fee_bps is not None here.
-                fee = amt * (rec_fee_bps or 0.0) / 10_000.0
-                credit(recipient, amt - fee)
-                credit(TREASURY_LAB_ID, fee)
-            valid.append(rec)
-        else:
-            invalid.append({"record": rec, "reason": "malformed entry"})
+            duplicate = any(
+                existing.get("reason") == item.get("reason")
+                and (existing.get("record") is rec
+                     or (isinstance(existing.get("record"), dict)
+                         and rh
+                         and existing["record"].get("record_hash") == rh))
+                for existing in merged_invalid)
+            if not duplicate:
+                merged_invalid.append(item)
+        invalid = merged_invalid
+    else:
+        invalid = future_invalid + invalid
+
     return {
         "balances": balances,
         "valid": valid,
         "invalid": invalid,
         "root": merkle_root([r["record_hash"] for r in valid]),
         "height": len(valid),
-        "fee_bps": fee_bps,
+        "fee_bps": PROTOCOL_FEE_BPS,
+        "pending_spends": pending_spends,
     }
 
 
@@ -413,10 +405,19 @@ def make_checkpoint(identity, merged: dict, ts: float | None = None) -> dict:
     return cp
 
 
-def cosign_checkpoint(identity, checkpoint: dict) -> dict:
-    """Return a copy of the checkpoint with this lab's cosignature added."""
+def cosign_checkpoint(identity, checkpoint: dict, expected_root: str | None = None) -> dict:
+    """Return a copy of the checkpoint with this lab's cosignature added.
+
+    When ``expected_root`` is given and does not match the
+    checkpoint's root, raise ValueError — blind cosigning of any
+    handed-in root is exactly how rubber-stamp checkpoints form.
+    """
     import copy
 
+    if expected_root is not None and checkpoint.get("root") != expected_root:
+        raise ValueError(
+            "expected_root does not match checkpoint root; "
+            "refusing to blindly cosign")
     cp = copy.deepcopy(checkpoint)
     # Signature covers the core (no signature/cosignatures fields yet
     # added for this signer — cosignatures are excluded from the core).
@@ -429,15 +430,17 @@ def cosign_checkpoint(identity, checkpoint: dict) -> dict:
     return cp
 
 
-def verify_checkpoint(checkpoint: dict, min_signers: int = 1,
+def verify_checkpoint(checkpoint: dict, min_signers: int = 2,
                       expected_root: str | None = None) -> bool:
     """Verify issuer signature + distinct cosigners >= min_signers (issuer counts).
 
-    The claimed ``lab_id`` of the issuer and of every cosigner must
-    match the lab id derived from that signer's ``signer_public_key``;
-    mismatched claims are rejected / not counted, so a signer cannot
-    impersonate another lab or stuff the quorum with aliases for one
-    key. Cosignatures from the same derived lab count once.
+    ``min_signers`` defaults to 2: a single-signer checkpoint is not a
+    quorum checkpoint. The claimed ``lab_id`` of the issuer and of
+    every cosigner must match the lab id derived from that signer's
+    ``signer_public_key``; mismatched claims are rejected / not
+    counted, so a signer cannot impersonate another lab or stuff the
+    quorum with aliases for one key. Cosignatures from the same
+    derived lab count once.
     """
     try:
         if checkpoint.get("schema") != _CHECKPOINT_SCHEMA:

@@ -48,6 +48,7 @@ def run_smoke(base_dir: str | Path | None = None) -> dict:
     # 1. Identities (encrypted key persistence round-trips).
     lab_a = identity.generate_identity("lab-a-m4pro")
     lab_b = identity.generate_identity("lab-b-5090")
+    lab_c = identity.generate_identity("lab-c-verifier")
     key_path, _ = identity.save_identity(lab_a, tmp / "keysA", passphrase="pw-a")
     assert identity.load_identity(key_path, passphrase="pw-a").lab_id == lab_a.lab_id
     steps.append(f"1 identities OK labA={lab_a.lab_id[:16]}… labB={lab_b.lab_id[:16]}…")
@@ -109,8 +110,15 @@ def run_smoke(base_dir: str | Path | None = None) -> dict:
     receipts.issue_for_comparison(lab_a, run_a, run_b)
     assert receipts.verify_chain() and receipts.reputation(lab_b.lab_id)["score"] > 0
     credit_ledger = credits.CreditLedger(tmp / "credits.jsonl")
-    credit_ledger.issue_earn(lab_a, lab_b.lab_id, "experiment_seconds", 3600,
-                             reference="task-smoke-1 replication receipt")
+    # Earns need a 64-hex artifact reference (nullifier), a verifier
+    # quorum (lab_a issuer + lab_c cosigner), and — for seconds work
+    # naming a passport class — the class-table hardware factor.
+    credit_ledger.issue_earn(
+        lab_a, lab_b.lab_id, "experiment_seconds", 3600,
+        hardware_factor=credits.CLASS_HARDWARE_FACTORS["nvidia-rtx5090-32gb"],
+        passport_slug="nvidia-rtx5090-32gb",
+        reference=artifacts.content_hash(b"smoke-work"),
+        cosigner_identities=(lab_c,))
     bal_b = credit_ledger.balance(lab_b.lab_id)
     credit_ledger.issue_spend(lab_b, min(10.0, bal_b), credit_to=lab_a.lab_id,
                               reason="inference tokens")
