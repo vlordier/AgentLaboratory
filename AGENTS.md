@@ -62,3 +62,7 @@ Rules:
   candidate file, fixed time budget, fixed metric, `results.tsv`
   keep/discard/crash logging, git advance/reset. Never edit the eval
   harness to improve the metric.
+- Long-term architecture is decentralised/collaborative
+  (`docs/DISTRIBUTED.md`): prefer signed, content-addressed artifacts
+  over in-memory shared state, pickles, or CWD-relative files; new code
+  should be stage-decoupled so any node can run any stage.

@@ -58,6 +58,10 @@ You can run Agent Laboratory against a fully local, OpenAI-compatible OLMoE serv
 
 Agent Laboratory's experiment loop follows the [autoresearch](https://github.com/karpathy/autoresearch) concept (Karpathy, 2026): an agent modifies one experiment file, runs it under a **fixed time budget**, checks a **fixed metric**, keeps the change if it improves (`results.tsv`: keep/discard/crash + git advance/reset), and repeats autonomously — ideally overnight. See [docs/AUTORESEARCH.md](docs/AUTORESEARCH.md) for the mapping onto this repo's phases, and [`autoresearch/program.md`](autoresearch/program.md) for a ready-to-use instruction template to point a coding agent at.
 
+#### Decentralised & collaborative at scale
+
+The target architecture removes the central orchestrator/server entirely: every stage (literature review, planning, data prep, experiments, interpretation, writing, review) produces **signed, content-addressed artifacts** that labs exchange peer-to-peer — git federation first, then libp2p/IPFS — claim tasks work-stealing style, replicate experiment runs on independent nodes for trust, and assign reviewers by verifiable sortition. See [docs/DISTRIBUTED.md](docs/DISTRIBUTED.md) for the stage-by-stage design and phased roadmap (Phase 0 artifact discipline → git federation → node daemon → open network).
+
 ## 🖥️ Installation
 
 ### uv option (recommended)

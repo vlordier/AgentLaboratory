@@ -1,0 +1,131 @@
+# Fully collaborative & decentralised Agent Laboratory — design
+
+Goal: **no central server, no single orchestrator, no single database.**
+Any number of labs (a laptop, a university cluster, a volunteer swarm)
+collaborate on research at every stage, and the system gets *better*, not
+slower, as it grows. This document is the target architecture and a phased
+roadmap starting from the current codebase (`ai_lab_repo.py`,
+`agents.py`, `mlesolver.py`, `papersolver.py`, `tools.py`, `inference.py`,
+`app.py`/AgentRxiv).
+
+Three principles:
+
+1. **Artifacts, not processes.** Stages don't call each other in-memory;
+   they produce signed, content-addressed artifacts (papers, plans, datasets,
+   experiment runs, reviews) that any node can fetch, verify, and build on.
+2. **Forks are the collaboration primitive.** A lab forks a research line,
+   improves it, and merges back via review — exactly like this repo's fork
+   model, generalized to research artifacts. Divergence is normal, not failure.
+3. **Trust through replication, not authority.** Results are believed because
+   independent nodes re-ran them and got the same metric — not because a
+   central server said so.
+
+## 1. Core building blocks (stage-independent)
+
+| Block | What | Why / scale property |
+|---|---|---|
+| **Node identity** | Ed25519 keypair per lab/node (`agentlab node init`); every artifact signed. Optional DID/institutional anchor for reputation portability. | Sybil resistance starts as web-of-trust (institutions vouch for labs); no central registry to capture. |
+| **Artifact model** | One schema family: `Paper`, `Plan`, `DatasetRef`, `ExperimentRun`, `CodeCandidate`, `Interpretation`, `Review`, `Task`. Each = JSON manifest + payloads, addressed by `sha256` of canonical content, carries author, parents (provenance, W3C PROV-style), timestamp, licence. | Content addressing = deduplication and tamper-evidence for free; identical artifacts from two nodes are the *same* artifact. |
+| **Transport (tiered)** | Tier 1 (MVP, zero infra): **git federation** — each lab is a git repo; artifacts are files; collaboration = fork/PR/remote. Tier 2: **libp2p gossipsub topics** per research question (`agentlab/<topic-id>`) for live announcements; **IPFS/S3-compatible content storage** for large payloads (checkpoints, datasets, logs); DHT for peer discovery. | Git tier works today, with GitHub/GitLab/self-hosted treated as dumb mirrors — no tier requires trusting an operator. |
+| **Task claiming** | Experiments/tasks are announced as signed tasks; a node claims by publishing a signed claim (topic + task hash), lease with expiry; first valid claim wins, expired leases return to the pool. Deterministic variant: consistent hashing of task-id → eligible node pool. | Decentralised work-stealing queue — no broker to overload or die; scales to volunteer compute (BOINC-style) for the experiment stage. |
+| **Verification by replication** | `ExperimentRun` is executed on ≥2 independent nodes (different hardware/operators); results merge only if metric/calibration hash agree within tolerance; disagreement opens a signed dispute with both logs attached. | Replaces trusted executors; also catches hardware nondeterminism honestly. |
+| **Review by sortition** | Reviewers for a paper/plan are drawn by verifiable random function (VRF) from active nodes, weighted by reputation (past kept contributions, verified replications), double-blind optional. Scores aggregated by median, reviews signed and public after the fact. | Prevents collusion/friendship rings and review bottlenecks at scale; nobody can volunteer to inflate their own paper. |
+| **Commit–reveal priority** | A lab can publish `sha256(hypothesis ‖ plan ‖ secret)` long before revealing content — proving priority/timestamp without scooping. Reveal later opens a normal artifact linked to the commitment. | Collaboration without fear: contribute early, disclose when ready. |
+| **Capability routing** | Nodes advertise capabilities (GPU + VRAM, local OLMoE backend, frontier-API access, LaTeX toolchain…). Tasks route to capable nodes; bulk stages (lit summaries, code iteration) prefer local/cheap backends, planning/review prefer any signed backend. | Heterogeneous scale: a Mac running local OLMoE contributes real work; a GPU cluster contributes experiment throughput. See `docs/OLMOE.md` for the inference side. |
+
+## 2. Collaboration at every stage
+
+| Stage (current code) | Collaborative mechanism | Decentralised mechanism |
+|---|---|---|
+| **Literature review** (`PhDStudentAgent`, `ArxivSearch`) | Federated paper corpus: labs publish their AgentRxiv papers + summaries as artifacts; anyone's lit-review starter set is the union over peers, deduplicated by hash; summaries are citable, forkable artifacts, not private notes. | Corpus lives in git/IPFS across labs; semantic search index is *local* (each node embeds what it holds — no central embedding service). AgentRxiv's Flask+SQLite server (`app.py`) becomes a dumb read-only mirror, then disappears. |
+| **Plan formulation** (`PostdocAgent ⇄ PhDStudentAgent`) | Plans are PRs: multiple labs (and their agents) propose competing plans for the same question; debate happens as signed comments/counter-plans; merge = explicit adoption record. Prediction: labs can stake reputation on which plan's experiments succeed. | No coordinator: plan artifacts reference the question artifact by hash; adoption is announced on the topic; competing plans coexist as forks until results adjudicate. |
+| **Data preparation** (`SWEngineer`/`MLEngineer`, `HFDataSearch`) | Datasets referenced by content hash + registry pointer (e.g. HF dataset id + revision hash), never silently re-uploaded; data-prep *code* is a shared artifact — a lab's cleaned dataset pipeline is reusable by all. | Payloads fetched from content storage/IPFS or the registry; prep runs locally on the claiming node. |
+| **Running experiments** (`MLESolver`, `tools.execute_code`) | **Distributed autoresearch** (`docs/AUTORESEARCH.md`): many nodes hill-climb the same candidate in parallel; each publishes `ExperimentRun` artifacts + `results.tsv` rows; best candidate by the fixed metric advances the shared line; losers remain as citable negative results. | Work-stealing task claims; containers (OCI image hash pinned in the run artifact) so any node executes any candidate; replication ≥2 nodes before a result counts (see §1). Fixed budget + fixed metric travel *inside* the task artifact, so eval can't be quietly moved. |
+| **Results interpretation** (`PostdocAgent`) | Interpretation is a *separate signed artifact* per lab, never overwritten: N labs interpret the same runs independently; disagreements are objects to explore, not edit wars. Meta-interpretation aggregates (median claims, flagged contradictions). | Runs are content-addressed, so “same evidence, different interpretation” is representable and auditable. |
+| **Report writing** (`PaperSolver`, `compile_latex`) | Collaborative writing with CRDT (Yjs/Automerge) for live sessions *or* section-wise git PRs for async: sections owned by labs, figures are artifacts with provenance to the exact `ExperimentRun`s behind them. | LaTeX/markdown source in git; PDF is a build artifact any node can rebuild from pinned sources + pinned run hashes (reproducible-paper check). |
+| **Review & refinement** (`ReviewersAgent.get_score`, `papersolver`) | Open signed reviews (sortition-assigned, §1) with structured scores; author rebuttals are artifacts linked to the review; refinement rounds are new versions, old versions immutable. | Reviewer pool = all active nodes; no editorial bottleneck; reputation updates from review quality (agreement with eventual replication outcomes). |
+
+AgentRxiv, generalized, is the substrate for all of this: today it shares
+*finished papers* through one Flask server; in this design it shares
+*every intermediate artifact* through an open, serverless exchange.
+
+## 3. Scaling properties
+
+- **Horizontal:** adding nodes adds compute (experiment stage), inference
+  capacity (local backends), and review capacity (sortition pool) linearly.
+  Topics shard the network: a node only subscribes to questions it works on.
+- **No hot spots:** discovery/announcements are gossip; payloads are
+  content-addressed and replicated k≥3 (erasure-coded for large artifacts);
+  any node leaving loses nothing the network needs.
+- **Fault tolerance:** node churn, crashed claims (lease expiry), and
+  Byzantine results (replication + disputes) are normal cases, not exceptions.
+- **Cost shape:** bulk work (code iteration, experiments) lands on donated/
+  local compute; expensive frontier-model calls only where a node chooses to
+  spend them, and are recorded in the artifact provenance for budgeting.
+- **Privacy when needed:** per-lab encrypted topics and commit–reveal (§1)
+  keep unpublished work private until a lab chooses to open it; openness is
+  per-artifact, not all-or-nothing.
+
+## 4. What has to change in this codebase
+
+Current centralisation points to remove, in order:
+
+1. **`LaboratoryWorkflow`** (`ai_lab_repo.py`) — decompose the in-memory
+   sequential orchestrator into stage functions that consume/produce
+   artifact directories (or git commits). `state_saves/*.pkl` pickles become
+   artifact manifests — pickles can't be shared or verified across nodes.
+2. **CWD-relative files** (`MATH_research_dir/`, `downloaded-paper.pdf`,
+   `Figure_1.png`) — all become content-addressed artifact stores
+   (`<store>/<sha256>/…`) with a manifest; this also fixes parallel-lab races.
+3. **`app.py`** (Flask + SQLite + import-time embedding model) — becomes an
+   optional read-only mirror of a local artifact store; the source of truth
+   is the signed artifact set, not the DB.
+4. **`inference.query_model`** — keep the signature; add node identity to
+   provenance (which backend, which node, token/cost accounting per artifact)
+   so capability routing and budgeting are auditable.
+5. **`tools.execute_code`** — run candidates in a pinned OCI container with
+   scrubbed env (started already), resource limits from the task artifact,
+   and output captured as a run artifact (log + metric + hashes).
+
+## 5. Phased roadmap
+
+- **Phase 0 — Artifact discipline (single lab).** Land the schemas, content
+  store, and signed manifests; stages read/write artifacts instead of shared
+  memory/pickles. Everything still runs locally exactly as today.
+- **Phase 1 — Git federation (few labs, no new infra).** Each lab's artifact
+  store is a git repo (forks remotes = peers). Cross-lab lit review and
+  plan PRs work over plain git/HTTPS. This is the fork model you already
+  used to create `vlordier/AgentLaboratory`, applied to research artifacts.
+- **Phase 2 — Node daemon + task claiming.** `agentlab node` advertises
+  capabilities, claims tasks (lease-based), executes stages locally
+  (OLMoE/API/GPU backends), publishes signed runs. Distributed autoresearch
+  experiments with ≥2-node replication inside a trusted lab consortium.
+- **Phase 3 — Open network.** libp2p pubsub/DHT, IPFS payloads, VRF review
+  sortition, reputation from verified contributions, commit–reveal topics.
+  Anyone can join with a laptop; governance = fork rights + reputation,
+  no central operator.
+- **Phase 4 — Scale hardening.** Hierarchical topics (field → question →
+  lab), erasure-coded replication, dispute/arbitration protocol formalised,
+  simulator (launch 100s of local node processes against synthetic topics)
+  and chaos tests (kill nodes mid-claim, corrupt artifacts, Byzantine
+  metric reports) in CI.
+
+## 6. Non-goals / honest limits
+
+- **No token/NFT incentive layer by default.** Contribution accounting is
+  signed receipts + reputation; if a community later wants a currency, it
+  can settle against the receipt log without changing the artifact formats.
+- **Not trustless for free.** Replication makes cheating *detectable and
+  expensive*, not impossible; institutional anchors still matter early on.
+- **Latency:** gossip and replication add minutes, not seconds. The design
+  targets overnight-scale research loops (autoresearch), not interactive chat.
+- **Legal:** artifacts carry licences explicitly; commit–reveal and private
+  topics exist partly so labs can satisfy embargoes/IP rules before opening.
+
+## 7. Immediate next step (small, useful alone)
+
+Phase 0's artifact store is independently valuable even without any network:
+stages write verifiable, resumable, shareable outputs instead of pickles in
+the CWD. It is the natural next implementation task after
+`docs/AUTORESEARCH.md` (each kept experiment already wants to become an
+`ExperimentRun` artifact with a `results.tsv` row).
