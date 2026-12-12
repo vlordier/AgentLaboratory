@@ -27,4 +27,9 @@ __pycache__/
 models/
 # autoresearch working notes (see docs/AUTORESEARCH.md) — never committed
 results.tsv
-run.log*.egg-info/
+run.log
+*.egg-info/
+# lab keys and ledger working files — never commit private keys
+*.key.pem
+*.pub.pem
+keys/
