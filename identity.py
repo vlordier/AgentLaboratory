@@ -53,6 +53,7 @@ from cryptography.hazmat.primitives.serialization import (
 __all__ = [
     "LabIdentity",
     "canonical_json",
+    "lab_id_from_public_der",
     "export_encrypted",
     "generate_identity",
     "identity_from_private_der",
@@ -85,6 +86,22 @@ def canonical_json(obj: dict) -> bytes:
     return json.dumps(
         obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False
     ).encode()
+
+
+def lab_id_from_public_der(public_der: bytes) -> str:
+    """Return ``"lab:" + sha256(public_der).hexdigest()``.
+
+    ``public_der`` is the SubjectPublicKeyInfo DER encoding of a public
+    key (e.g. :meth:`LabIdentity.public_key_der`); the result is the
+    deterministic lab id for that key.
+    """
+    if isinstance(public_der, (bytearray, memoryview)):
+        public_der = bytes(public_der)
+    if not isinstance(public_der, bytes):
+        raise TypeError(
+            f"public_der must be bytes, got {type(public_der).__name__}"
+        )
+    return "lab:" + hashlib.sha256(public_der).hexdigest()
 
 
 def _passphrase_to_bytes(
@@ -179,7 +196,7 @@ class LabIdentity:
     @property
     def lab_id(self) -> str:
         """Deterministic identity: ``"lab:" + sha256(SPKI DER).hexdigest()``."""
-        return "lab:" + hashlib.sha256(self.public_key_der()).hexdigest()
+        return lab_id_from_public_der(self.public_key_der())
 
     # -- signing ----------------------------------------------------------
 
@@ -339,6 +356,62 @@ def verify_json(public_der: bytes, obj: dict, signature_hex: str) -> bool:
 # -- key persistence ------------------------------------------------------
 
 
+def _secure_write_atomic(target: Path, data: bytes) -> None:
+    """Write ``data`` to ``target`` atomically, without following symlinks.
+
+    The data is first written to a fresh temp file in the same directory,
+    created with ``os.open(O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW, 0o600)``
+    (``O_NOFOLLOW`` where available), then ``os.replace``d onto the
+    target. If the target already exists (including as a symlink), raise
+    :class:`FileExistsError` and leave the existing file untouched — an
+    existing identity key is never overwritten.
+    """
+    if os.path.lexists(target):
+        raise FileExistsError(f"refusing to overwrite existing file: {target}")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    tmp_path: Path | None = None
+    fd: int | None = None
+    for _ in range(100):
+        candidate = target.parent / (
+            f".{target.name}.tmp-{os.getpid()}-{os.urandom(8).hex()}"
+        )
+        try:
+            fd = os.open(candidate, flags, 0o600)
+        except FileExistsError:
+            continue
+        tmp_path = candidate
+        break
+    if fd is None or tmp_path is None:
+        raise FileExistsError(f"could not create temp file for: {target}")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fd = None
+            fh.write(data)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        if os.path.lexists(target):
+            raise FileExistsError(
+                f"refusing to overwrite existing file: {target}"
+            )
+        os.replace(tmp_path, target)
+        tmp_path = None
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
 def save_identity(
     identity: LabIdentity,
     dir_path: str | Path,
@@ -348,8 +421,11 @@ def save_identity(
 
     Writes ``<lab_id>.key.pem`` (PKCS8 PEM, encrypted with
     ``BestAvailableEncryption`` if ``passphrase`` is given/truthy, else
-    ``NoEncryption``; chmod ``0o600`` where supported) and
-    ``<lab_id>.pub.pem`` (SPKI PEM). Returns ``(key_path, pub_path)``.
+    ``NoEncryption``) and ``<lab_id>.pub.pem`` (SPKI PEM), each created
+    atomically with mode ``0o600`` (temp file in the same directory,
+    then ``os.replace``; symlinks are never followed). If either target
+    already exists, :class:`FileExistsError` is raised and nothing is
+    overwritten. Returns ``(key_path, pub_path)``.
     """
     if not isinstance(identity, LabIdentity):
         raise ValueError(
@@ -370,12 +446,23 @@ def save_identity(
     key_path = directory / f"{identity.lab_id}.key.pem"
     pub_path = directory / f"{identity.lab_id}.pub.pem"
 
-    key_path.write_bytes(private_pem)
+    # Fail cleanly before writing anything if either target exists
+    # (including a dangling symlink): never overwrite or follow it.
+    for target in (key_path, pub_path):
+        if os.path.lexists(target):
+            raise FileExistsError(
+                f"refusing to overwrite existing file: {target}"
+            )
+    _secure_write_atomic(key_path, private_pem)
     try:
-        os.chmod(key_path, 0o600)
-    except (OSError, NotImplementedError):
-        pass  # permissions are best-effort where unsupported
-    pub_path.write_bytes(public_pem)
+        _secure_write_atomic(pub_path, public_pem)
+    except BaseException:
+        # Roll back the key we just created so the pair fails cleanly.
+        try:
+            os.unlink(key_path)
+        except OSError:
+            pass
+        raise
     return key_path, pub_path
 
 

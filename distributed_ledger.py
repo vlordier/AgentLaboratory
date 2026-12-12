@@ -9,12 +9,31 @@ on the same balances. A spend that would overdraw at its replay
 position (e.g. a forked double-spend) is invalid on every replica —
 deterministically, without consensus.
 
+Replay verification (``merge_entries``) applies the same rules as
+``credits.CreditLedger`` replay, so a record that would not count in a
+local balance cannot count merged either:
+
+- record hash + signature must verify, and the lab id *derived* from
+  ``signer_public_key`` must equal the record's claimed ``lab_id``
+  (a signer cannot claim another lab's id — framing is impossible);
+- earns: issuer != subject (no self-issuance) and ``credits`` must
+  match recomputation from amount/work_kind/hardware_factor/
+  utilization/ts under the canonical protocol constants
+  (``credits.PROTOCOL_*``). A ``params`` field, when present, must
+  equal those protocol constants exactly, else the record is invalid
+  ("non-protocol params") — a fake genesis cannot mint extra credits;
+- spends: the derived signer must equal ``subject`` (the spender),
+  and the fee is taken from the record's own ``fee_bps`` (fallback
+  ``PROTOCOL_FEE_BPS``), not from the merging replica's setting;
+- all amount/credit/ts values must be finite.
+
 Accountability instead of consensus:
 
 - **Checkpoints** — labs periodically sign (height, merkle_root) over
   their merged view and *cosign* each other's (transparency-log style
   witnessing). A quorum of distinct cosigners makes a checkpoint hard
-  to rewrite retroactively.
+  to rewrite retroactively. Claimed lab ids are always checked
+  against the id derived from the signer's public key.
 - **Equivocation proofs** — two different roots signed by the same lab
   at the same height are cryptographic proof of misbehaviour
   (``detect_equivocation``), feeding reputation slashing (GOVERNANCE.md).
@@ -32,9 +51,19 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 
-from credits import TREASURY_LAB_ID
-from identity import canonical_json, verify_json
+from credits import (
+    PROTOCOL_AMPLITUDE,
+    PROTOCOL_FEE_BPS,
+    PROTOCOL_GENESIS_TS,
+    PROTOCOL_TAU_DAYS,
+    TREASURY_LAB_ID,
+    WORK_UNIT_SIZES,
+    epoch_multiplier,
+    market_multiplier,
+)
+from identity import canonical_json, lab_id_from_public_der, verify_json
 
 __all__ = [
     "merge_entries",
@@ -49,7 +78,16 @@ __all__ = [
 
 _CHECKPOINT_SCHEMA = "agentlab-ledger-checkpoint/1"
 _ANCHOR_SCHEMA = "agentlab-ledger-anchor/1"
-_PROTOCOL_FEE_BPS = 100  # must match CreditLedger defaults network-wide
+_PROTOCOL_FEE_BPS = PROTOCOL_FEE_BPS  # must match CreditLedger defaults network-wide
+_ENTRY_TYPES = {"earn", "spend"}
+_MAX_HARDWARE_FACTOR = 1000.0
+
+_PROTOCOL_PARAMS = {
+    "genesis_ts": PROTOCOL_GENESIS_TS,
+    "amplitude": PROTOCOL_AMPLITUDE,
+    "tau_days": PROTOCOL_TAU_DAYS,
+    "fee_bps": PROTOCOL_FEE_BPS,
+}
 
 
 def _record_hash(rec: dict) -> str:
@@ -57,19 +95,169 @@ def _record_hash(rec: dict) -> str:
     return hashlib.sha256(canonical_json(core)).hexdigest()
 
 
-def _verify_record(rec: dict) -> bool:
+def _is_finite_number(value) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+    )
+
+
+def _record_fee_bps(rec: dict):
+    """Recorded spend fee (bps), protocol fallback, or None if invalid.
+
+    Mirrors credits._record_fee_bps: the record's own top-level
+    ``fee_bps`` (else ``params.fee_bps``), else ``PROTOCOL_FEE_BPS``.
+    Present-but-non-finite/out-of-range fees make the record invalid.
+    """
+    value = None
+    if "fee_bps" in rec and rec.get("fee_bps") is not None:
+        value = rec["fee_bps"]
+    elif isinstance(rec.get("params"), dict) and rec["params"].get("fee_bps") is not None:
+        value = rec["params"]["fee_bps"]
+    else:
+        return float(PROTOCOL_FEE_BPS)
+    if not _is_finite_number(value):
+        return None
+    fee = float(value)
+    if fee < 0.0 or fee > 10_000.0:
+        return None
+    return fee
+
+
+def _recompute_earn_credits(rec: dict):
+    """Protocol-params recomputation of an earn's credits (None if malformed)."""
     try:
-        if rec.get("record_hash") != _record_hash(rec):
-            return False
-        pub = bytes.fromhex(rec.get("signer_public_key", ""))
-        signed = {k: v for k, v in rec.items() if k not in ("signature", "record_hash")}
-        return bool(verify_json(pub, signed, rec.get("signature", "")))
+        work_kind = rec.get("work_kind")
+        if work_kind not in WORK_UNIT_SIZES:
+            return None
+        amount = rec.get("amount")
+        hardware_factor = rec.get("hardware_factor")
+        utilization = rec.get("utilization")
+        ts = rec.get("ts")
+        if not _is_finite_number(amount) or float(amount) <= 0:
+            return None
+        if not _is_finite_number(hardware_factor) or float(hardware_factor) <= 0:
+            return None
+        if utilization is not None and not _is_finite_number(utilization):
+            return None
+        if not _is_finite_number(ts):
+            return None
+        hw = min(float(hardware_factor), _MAX_HARDWARE_FACTOR)
+        em = epoch_multiplier(float(ts), float(PROTOCOL_GENESIS_TS),
+                              PROTOCOL_AMPLITUDE, PROTOCOL_TAU_DAYS)
+        mm = market_multiplier(utilization)
+        base = (float(amount) / WORK_UNIT_SIZES[work_kind]) * hw
+        return round(base * em * mm, 6)
     except Exception:
+        return None
+
+
+def _credits_match(actual, expected) -> bool:
+    if expected is None or not _is_finite_number(actual):
         return False
+    actual_f = float(actual)
+    expected_f = float(expected)
+    if actual_f <= 0 or expected_f <= 0:
+        return False
+    return abs(actual_f - expected_f) <= 1e-4 * abs(expected_f) + 1e-9
+
+
+def _params_are_protocol(rec: dict) -> bool:
+    """True if no params are recorded, or they equal the protocol constants."""
+    if "params" not in rec or rec.get("params") is None:
+        return True
+    params = rec["params"]
+    if not isinstance(params, dict):
+        return False
+    for key, expected in _PROTOCOL_PARAMS.items():
+        value = params.get(key)
+        if not _is_finite_number(value) or float(value) != float(expected):
+            return False
+    # No extra/missing keys beyond the protocol set.
+    return set(params.keys()) == set(_PROTOCOL_PARAMS.keys())
+
+
+def _verify_record_detailed(rec):
+    """(ok, reason) — full per-record verification for merge replay."""
+    try:
+        if not isinstance(rec, dict):
+            return False, "malformed entry"
+        if rec.get("schema") != "agentlab-credit/1":
+            return False, "malformed entry"
+        rtype = rec.get("type")
+        if rtype not in _ENTRY_TYPES:
+            return False, "malformed entry"
+        lab_id = rec.get("lab_id")
+        if not isinstance(lab_id, str) or not lab_id:
+            return False, "malformed entry"
+        if not _is_finite_number(rec.get("ts")):
+            return False, "non-finite value"
+        credits = rec.get("credits")
+        if not _is_finite_number(credits) or float(credits) <= 0:
+            return False, "non-finite value"
+        # Hash + signer binding + signature (order preserves the
+        # historical "bad hash or signature" reason for tampered rows).
+        if rec.get("record_hash") != _record_hash(rec):
+            return False, "bad hash or signature"
+        try:
+            pub = bytes.fromhex(rec.get("signer_public_key", ""))
+        except Exception:
+            return False, "bad hash or signature"
+        derived_lab_id = lab_id_from_public_der(pub)
+        if derived_lab_id != lab_id:
+            return False, "lab_id does not match signer_public_key"
+        signed = {k: v for k, v in rec.items() if k not in ("signature", "record_hash")}
+        if not verify_json(pub, signed, rec.get("signature", "")):
+            return False, "bad hash or signature"
+        if not _params_are_protocol(rec):
+            return False, "non-protocol params"
+        if rtype == "earn":
+            subject = rec.get("subject")
+            if not isinstance(subject, str) or not subject:
+                return False, "malformed entry"
+            if subject == lab_id:
+                return False, "self-issuance"
+            expected = _recompute_earn_credits(rec)
+            if expected is None:
+                return False, "malformed entry"
+            if not _credits_match(credits, expected):
+                return False, "earn credits do not match recomputation"
+        else:  # spend
+            subject = rec.get("subject")
+            # Derived signer == lab_id (checked above): require the
+            # spender (subject) to be that signer.
+            if subject != derived_lab_id:
+                return False, "spend signer does not match subject"
+            if _record_fee_bps(rec) is None:
+                return False, "non-finite value"
+        return True, ""
+    except Exception:
+        return False, "malformed entry"
+
+
+def _verify_record(rec: dict) -> bool:
+    ok, _reason = _verify_record_detailed(rec)
+    return ok
+
+
+def _derived_lab_id(signer_public_key_hex):
+    """Lab id derived from a hex-encoded signer public key, else None."""
+    try:
+        pub = bytes.fromhex(signer_public_key_hex or "")
+    except Exception:
+        return None
+    try:
+        return lab_id_from_public_der(pub)
+    except Exception:
+        return None
 
 
 def collect_entries(paths) -> list[dict]:
-    """Read raw entries from several ledger files (no verification yet)."""
+    """Read raw entries from several ledger files (no verification yet).
+
+    Malformed JSON lines are skipped rather than bricking collection.
+    """
     out: list[dict] = []
     for path in paths:
         from pathlib import Path
@@ -79,8 +267,14 @@ def collect_entries(paths) -> list[dict]:
             continue
         for line in p.read_text().splitlines():
             line = line.strip()
-            if line:
-                out.append(json.loads(line))
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except Exception:
+                continue
+            if isinstance(rec, dict):
+                out.append(rec)
     return out
 
 
@@ -99,28 +293,52 @@ def merkle_root(record_hashes) -> str:
     return level[0]
 
 
-def merge_entries(entries: list[dict], fee_bps: int = _PROTOCOL_FEE_BPS) -> dict:
+def merge_entries(entries: list[dict], fee_bps: int = _PROTOCOL_FEE_BPS,
+                  expiry_days: float | None = None) -> dict:
     """Deterministically replay a merged entry set.
 
     Returns {"balances": {lab_id: float}, "valid": [...], "invalid":
     [{"record":..., "reason":...}], "root": merkle root of valid hashes,
-    "height": len(valid)}. Invalid = bad signature/hash, malformed,
-    self-payment, or a spend that overdraws at its replay position
-    (double-spend loser). Every replica with the same entry set and
-    fee_bps converges to the same result regardless of input order.
+    "height": len(valid)}. Invalid = bad signature/hash, signer/lab-id
+    binding mismatch, malformed or non-finite values, self-issuance,
+    earn credits that do not match protocol-params recomputation,
+    non-protocol ``params``, a forged spend (signer != subject),
+    self-payment, an expired earn (when ``expiry_days`` is set), or a
+    spend that overdraws at its replay position (double-spend loser).
+    Every replica with the same entry set converges to the same result
+    regardless of input order.
+
+    Fees: each spend's fee is taken from the record's own ``fee_bps``
+    (fallback ``PROTOCOL_FEE_BPS``); the ``fee_bps`` argument is kept
+    for compatibility and echoed in the result, but does not override
+    recorded fees.
+
+    Expiry: when ``expiry_days`` is set, earns older than that many
+    days relative to the maximum ``ts`` in the (verified) entry set
+    are excluded as expired. Using the set's max ts as "now" keeps the
+    replay deterministic — every replica holding the same set agrees.
     """
+    if expiry_days is not None:
+        if not _is_finite_number(expiry_days) or float(expiry_days) < 0:
+            raise ValueError("expiry_days must be a finite non-negative number or None")
+        expiry_days = float(expiry_days)
     seen: dict[str, dict] = {}
     invalid: list[dict] = []
     for rec in entries:
+        if not isinstance(rec, dict):
+            invalid.append({"record": rec, "reason": "malformed entry"})
+            continue
         rh = rec.get("record_hash")
-        if not rh or rh in seen:
+        if rh and rh in seen:
             continue
-        if not _verify_record(rec):
-            invalid.append({"record": rec, "reason": "bad hash or signature"})
+        ok, reason = _verify_record_detailed(rec)
+        if not ok:
+            invalid.append({"record": rec, "reason": reason})
             continue
-        seen[rh] = rec
+        seen[rec["record_hash"]] = rec
 
     ordered = sorted(seen.values(), key=lambda r: (float(r.get("ts", 0.0)), r["record_hash"]))
+    now_ts = max((float(r.get("ts", 0.0)) for r in ordered), default=None)
     balances: dict[str, float] = {}
     valid: list[dict] = []
 
@@ -135,6 +353,10 @@ def merge_entries(entries: list[dict], fee_bps: int = _PROTOCOL_FEE_BPS) -> dict
         subject = rec.get("subject")
         amt = float(rec.get("credits", 0) or 0)
         if rtype == "earn" and subject and amt > 0:
+            if (expiry_days is not None and now_ts is not None
+                    and (now_ts - float(rec.get("ts", 0.0))) > expiry_days * 86400.0):
+                invalid.append({"record": rec, "reason": "expired earn"})
+                continue
             credit(subject, amt)
             valid.append(rec)
         elif rtype == "spend" and subject and amt > 0:
@@ -147,7 +369,9 @@ def merge_entries(entries: list[dict], fee_bps: int = _PROTOCOL_FEE_BPS) -> dict
                 continue
             debit(subject, amt)
             if recipient:
-                fee = amt * fee_bps / 10_000.0
+                rec_fee_bps = _record_fee_bps(rec)
+                # Verified above, so rec_fee_bps is not None here.
+                fee = amt * (rec_fee_bps or 0.0) / 10_000.0
                 credit(recipient, amt - fee)
                 credit(TREASURY_LAB_ID, fee)
             valid.append(rec)
@@ -207,7 +431,14 @@ def cosign_checkpoint(identity, checkpoint: dict) -> dict:
 
 def verify_checkpoint(checkpoint: dict, min_signers: int = 1,
                       expected_root: str | None = None) -> bool:
-    """Verify issuer signature + distinct cosigners >= min_signers (issuer counts)."""
+    """Verify issuer signature + distinct cosigners >= min_signers (issuer counts).
+
+    The claimed ``lab_id`` of the issuer and of every cosigner must
+    match the lab id derived from that signer's ``signer_public_key``;
+    mismatched claims are rejected / not counted, so a signer cannot
+    impersonate another lab or stuff the quorum with aliases for one
+    key. Cosignatures from the same derived lab count once.
+    """
     try:
         if checkpoint.get("schema") != _CHECKPOINT_SCHEMA:
             return False
@@ -215,13 +446,20 @@ def verify_checkpoint(checkpoint: dict, min_signers: int = 1,
             return False
         core = _checkpoint_core(checkpoint)
         issuer_pub = bytes.fromhex(checkpoint.get("signer_public_key", ""))
+        if lab_id_from_public_der(issuer_pub) != checkpoint.get("lab_id"):
+            return False
         if not verify_json(issuer_pub, core, checkpoint.get("signature", "")):
             return False
         signers = {checkpoint.get("lab_id")}
-        for cosig in checkpoint.get("cosignatures", []):
+        for cosig in checkpoint.get("cosignatures", []) or []:
+            if not isinstance(cosig, dict):
+                continue
+            derived = _derived_lab_id(cosig.get("signer_public_key", ""))
+            if derived is None or derived != cosig.get("lab_id"):
+                continue
             pub = bytes.fromhex(cosig.get("signer_public_key", ""))
             if verify_json(pub, core, cosig.get("signature", "")):
-                signers.add(cosig.get("lab_id"))
+                signers.add(derived)
         signers.discard(None)
         return len(signers) >= min_signers
     except Exception:
@@ -234,19 +472,28 @@ def detect_equivocation(checkpoints: list[dict]) -> list[dict]:
     Returns proof bundles: {"lab_id", "height", "roots": [...],
     "checkpoints": [...]} — the pair of validly-signed checkpoints is
     self-contained evidence for slashing (docs/GOVERNANCE.md).
+
+    Only checkpoints whose claimed ``lab_id`` matches the id derived
+    from ``signer_public_key`` (and whose signature verifies) count,
+    so an attacker cannot frame a victim by signing a conflicting
+    checkpoint under the victim's claimed id with the attacker's key.
     """
     by_key: dict[tuple, dict[str, list[dict]]] = {}
     for cp in checkpoints:
-        if cp.get("schema") != _CHECKPOINT_SCHEMA:
+        if not isinstance(cp, dict) or cp.get("schema") != _CHECKPOINT_SCHEMA:
             continue
-        # only count checkpoints whose issuer signature verifies
+        # only count checkpoints whose issuer signature verifies and
+        # whose claimed lab_id is the derived signer identity
         try:
             pub = bytes.fromhex(cp.get("signer_public_key", ""))
+            if lab_id_from_public_der(pub) != cp.get("lab_id"):
+                continue
             if not verify_json(pub, _checkpoint_core(cp), cp.get("signature", "")):
                 continue
+            height = int(cp.get("height", -1))
         except Exception:
             continue
-        key = (cp.get("lab_id"), int(cp.get("height", -1)))
+        key = (cp.get("lab_id"), height)
         by_key.setdefault(key, {}).setdefault(cp.get("root"), []).append(cp)
     proofs = []
     for (lab_id, height), roots in sorted(by_key.items()):

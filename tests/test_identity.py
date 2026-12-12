@@ -17,6 +17,7 @@ from identity import (
     identity_from_private_der,
     identity_from_private_pem,
     import_encrypted,
+    lab_id_from_public_der,
     load_identity,
     save_identity,
     verify_bytes,
@@ -59,6 +60,14 @@ def test_generate_lab_id_format_and_stability():
 
 def test_generate_identities_are_distinct():
     assert generate_identity("same").lab_id != generate_identity("same").lab_id
+
+
+def test_lab_id_from_public_der():
+    identity = generate_identity("lab-a")
+    der = identity.public_key_der()
+    assert lab_id_from_public_der(der) == identity.lab_id
+    assert lab_id_from_public_der(der) == "lab:" + hashlib.sha256(der).hexdigest()
+    assert lab_id_from_public_der(bytearray(der)) == identity.lab_id
 
 
 def test_public_key_encodings_round_trip():
@@ -199,6 +208,52 @@ def test_save_load_with_passphrase(tmp_path):
         load_identity(key_path, passphrase="wrong")
     with pytest.raises(ValueError):
         load_identity(key_path)  # no passphrase for an encrypted key
+
+
+def test_save_identity_second_save_same_dir_fails_cleanly(tmp_path):
+    identity = generate_identity("lab-a")
+    key_path, pub_path = save_identity(identity, tmp_path)
+    key_bytes = key_path.read_bytes()
+    pub_bytes = pub_path.read_bytes()
+    with pytest.raises(FileExistsError):
+        save_identity(identity, tmp_path)
+    # Original files untouched and still loadable.
+    assert key_path.read_bytes() == key_bytes
+    assert pub_path.read_bytes() == pub_bytes
+    assert load_identity(key_path).lab_id == identity.lab_id
+    # No leftover temp files from the failed save.
+    assert not list(tmp_path.glob(".*.tmp-*"))
+
+
+def test_save_identity_does_not_follow_symlink(tmp_path):
+    identity = generate_identity("lab-a")
+    victim = tmp_path / "victim.txt"
+    victim.write_text("do not touch")
+    key_target = tmp_path / f"{identity.lab_id}.key.pem"
+    try:
+        key_target.symlink_to(victim)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks not supported")
+    with pytest.raises(FileExistsError):
+        save_identity(identity, tmp_path)
+    assert victim.read_text() == "do not touch"
+    assert key_target.is_symlink()
+
+
+def test_save_identity_pub_symlink_fails_cleanly(tmp_path):
+    identity = generate_identity("lab-a")
+    victim = tmp_path / "victim-pub.txt"
+    victim.write_text("do not touch")
+    pub_target = tmp_path / f"{identity.lab_id}.pub.pem"
+    try:
+        pub_target.symlink_to(victim)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks not supported")
+    with pytest.raises(FileExistsError):
+        save_identity(identity, tmp_path)
+    assert victim.read_text() == "do not touch"
+    # Key must not have been left behind by the failed pair-write.
+    assert not (tmp_path / f"{identity.lab_id}.key.pem").exists()
 
 
 # -- encrypted export / import ------------------------------------------------------
