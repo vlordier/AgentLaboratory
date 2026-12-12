@@ -55,6 +55,39 @@ Radicle** for artifact repositories (plans as patches, reviews as issues)
 re-evaluate freenet-git/Twigpine at Phase 3. None of this changes the
 artifact schemas in §1 — transport is swappable underneath them.
 
+### Decentralised compute — researched options (Dec 2026)
+
+Four distinct models exist; they solve different problems and should not be
+conflated:
+
+| Model | How it works | Verification | Fit for AgentLab |
+|---|---|---|---|
+| **Incentive-protocol networks — Bittensor** ([bittensor.com](https://bittensor.com), Python SDK/`btcli`) | Independent *subnets* each define a digital commodity (inference, storage, prediction…). Miners produce it, validators score miners, stakers back validators; the chain pays TAO in proportion to scored value (Yuma consensus; per-subnet tokens since Dynamic TAO). Live inference subnets exist (e.g. Chutes, SN64), plus serverless-GPU providers that grew out of the ecosystem (Targon, now also selling confidential/TEE GPU VMs). | Validators re-score sampled miner outputs; security = economic (stake at risk) + statistical sampling. | **As a supplier, not a foundation.** A subnet inference endpoint is just another OpenAI-compatible backend behind `inference.py`'s `local/` routing. Intriguing Phase-4 experiment: autoresearch tasks are unusually validator-friendly (fixed budget + fixed machine-verifiable metric + replication), so an “AgentLab subnet” scoring `ExperimentRun` artifacts is structurally sound — but token emissions/volatility, validator/staker centralisation, and score-gaming are real costs that must not sit under the core protocol. |
+| **Compute marketplaces (DePIN / plain markets)** — io.net, Akash, Render/Aethir-class networks | Providers list GPU/container capacity; buyers rent by the hour (io.net: verified GPU clusters w/ Ray/Kubernetes; Akash: container leases with GPU providers). | Platform device attestation + your own passport canaries (§`HARDWARE.md`); trust ultimately via replication, not the marketplace. | **Burst capacity.** Rent a 5090/A100 when the swarm can't cover an experiment/replication queue. The rented node still publishes a hardware passport and still gets replicated — marketplace is procurement, not trust. |
+| **Verified decentralised training** — Gensyn, Prime Intellect | Training jobs split across many untrusted contributors with verification (Gensyn: optimistic re-execution/graph verification games; Prime Intellect: decentralised training stack + verifiable compute). | Cryptographic/optimistic verification of training steps — the hardest verification problem of the four. | For scaling an autoresearch *winner* into a real training run too big for one node. Unnecessary at AgentLab's usual fixed-5-minutescale; relevant when a candidate graduates. |
+| **Volunteer/credit compute** — BOINC, Folding@home lineage | Donated home/lab cycles run project work units; contributors earn credit/reputation, not money. Projects are server-centralised, compute is donated. | Work-unit replication (BOINC validates by quorum) — the direct ancestor of our ≥2-node replication rule. | **The default model for our own swarm.** Signed contribution receipts + reputation ≈ BOINC credit, generalised per artifact. This is why §6 says no token by default: the incentive that matters early is scientific credit/priority, and it works without emissions politics. |
+
+Layered recommendation:
+
+- **Base:** own nodes + signed reputation receipts (BOINC model). Costs
+  nothing, aligns incentives with replicable science, no token exposure.
+- **Burst:** rent passport-verified capacity from compute marketplaces for
+  experiment peaks; buy commodity inference through OpenAI-compatible
+  endpoints (marketplace or subnet) behind the existing backend routing.
+- **Verification:** keep the protocol's own ≥2-node replication + disputes
+  (optionally Gensyn-style optimistic challenge games later) — never
+  outsource trust to a token price.
+- **Optional, Phase 4:** prototype a Bittensor-style scoring subnet *for
+  autoresearch artifacts specifically*, once the artifact/replication
+  formats have proven out permissionlessly. If it dies, nothing core was
+  built on it.
+
+Risks to keep explicit: validator/staker centralisation in incentive
+networks, scalar-score gaming (Goodhart), token volatility, latency and
+data confidentiality for unpublished hypotheses (TEE/confidential-compute
+offerings exist, e.g. Targon's TDX VMs — commit–reveal in §1 remains the
+cheaper default), and supply spikes exactly when everyone wants GPUs.
+
 ## 2. Collaboration at every stage
 
 | Stage (current code) | Collaborative mechanism | Decentralised mechanism |
