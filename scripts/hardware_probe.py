@@ -12,6 +12,14 @@ Memory-bandwidth figures for recognised chips are public-spec values
 (marked "spec") — treat them as claims to be replaced by signed
 benchmarks (see docs/HARDWARE.md). Everything else is probed live.
 
+Passport fields are self-attested claims by the probing lab until
+canary-verified: bandwidth and any ``benchmark_tok_s`` figure are
+unverified assertions (``benchmark_source`` records their provenance,
+currently ``"none-speculative"`` when no benchmark has been run),
+not protocol-trusted measurements. Downstream matching should prefer
+canary-verified benchmarks and discount spec-only passports; fits may
+require a benchmark when the task envelope asks for one.
+
 External probe commands (``sysctl``, ``nvidia-smi``, ``rocm-smi``) are
 resolved via ``PATH`` and their output is trusted as-is on that basis;
 numbers parsed from them are guarded (see ``_int_or_none``) so malformed
@@ -219,6 +227,10 @@ def build_passport() -> dict:
         "os": system,
         "arch": platform.machine(),
         "python": sys.version.split()[0],
+        # No measured benchmark yet: self-attested/spec-only until canary-verified.
+        "benchmark_tok_s": None,
+        "benchmark_source": "none-speculative",
+        "energy_tok_per_watt": None,
     }
     if system == "Darwin":
         passport.update(probe_apple())
