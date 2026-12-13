@@ -14,6 +14,7 @@
 | [GOVERNANCE.md](GOVERNANCE.md) | Fork rights, schema versioning, disputes, key revocation, licences |
 | [PRIVACY.md](PRIVACY.md) | Threat model, data classes, sealed artifacts, private training (secure agg/DP/split/TEE), inference privacy ladder, serving others, cross-hardware train→export→infer pipeline |
 | [CAMPAIGNS.md](CAMPAIGNS.md) | Research unit = (model × hardware target): stack-wide optimisation (engine/architecture/data/training/quant/serving), worked V100-train → M4-infer campaign, fleet resource maximisation |
+| [BASELINE.md](BASELINE.md) | The decentralised source of truth: versioned baseline suites (eval+data pinned by hash), median-of-replications reference values, signed graduation/promotion records, cosigned registry root |
 | [LEVERS.md](LEVERS.md) | The optimisation-lever taxonomy: every dimension maximised jointly (compute, bandwidth, memory, storage, existing knowledge, data, architecture, energy, time, cost, privacy, trust, reuse, exploration, participation) — registry in `../levers.py` |
 | [REVIEW.md](REVIEW.md) / [MARKET_REVIEW.md](MARKET_REVIEW.md) | Adversarial reviews: code-security findings + strict market/mechanism-design findings (all live-probed), fix orders, residual gaps |
 

@@ -78,8 +78,11 @@ Rules:
   artifacts to X25519 lab keys bound to Ed25519 identity, DP-noise
   helpers, prompt redaction; spec in `docs/PRIVACY.md` — data-class
   tiers: local → LAN → trusted peers → attested TEE → public, with
-  client-side redaction before any remote tier). Governance:
-  `docs/GOVERNANCE.md`.
+  client-side redaction before any remote tier), `baseline.py`
+  (decentralised source of truth: versioned baseline suites pinned
+  by hash, median-aggregated reference measurements, signed
+  graduation/promotion records + registry root; `docs/BASELINE.md`).
+  Governance: `docs/GOVERNANCE.md`.
 - Autonomous experiment loops follow the autoresearch concept
   (`docs/AUTORESEARCH.md`, template in `autoresearch/program.md`): one
   candidate file, fixed time budget, fixed metric, `results.tsv`

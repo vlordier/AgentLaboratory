@@ -114,3 +114,14 @@ task for that campaign, it gets priority (it *is* the ground truth for
 that cell); training tasks claim by passport efficiency on the
 `train_pool_classes`. Same ledger, same claims — the envelope just
 carries both ends of the pipeline.
+
+## Graduation: the decentralised source of truth
+
+Campaigns graduate candidates against a frozen baseline suite
+(eval artifact + dataset pinned by hash, per-epoch), with baseline
+reference values median-aggregated from replicated measurements and
+promotion recorded in signed, cosigned-registry records — no central
+operator owns the yardstick. Specification and implementation:
+[`BASELINE.md`](BASELINE.md) / `baseline.py`
+(`make_baseline_suite`, `aggregate_baseline`, `evaluate_graduation`,
+`make_promotion_record`, `registry_root`).
